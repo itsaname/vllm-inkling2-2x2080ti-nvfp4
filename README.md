@@ -98,6 +98,11 @@ below was measured on. **Exactly 24 files differ from the pristine wheel**, all 
 `models/inkling*/` plus the single gate in `platforms/cuda.py`. Nothing else is patched, and no
 source build is needed — the wheel ships `sm_75` cubins.
 
+No venv yet? `scripts/setup_venv.sh` builds one and is host-agnostic: it probes for the first
+Python ≥ 3.10 that can `import torch` (override with `BASE_PY=...`), creates `<repo>/.venv`
+(override with `VENV=...`), and supports `ISOLATED=1` (self-contained install) and `DRY_RUN=1`
+(print the plan only).
+
 If `pip` resolves a different vLLM build the patch applies with fuzz or fails outright: `0.34.0`
 has no `inkling2` package, and `dev17` hard-codes bf16 further (inline `cvt.rn.bf16.f32` PTX).
 
@@ -175,10 +180,29 @@ DSpark speculative decoding is untested (disabled throughout).
 ### Reproduce
 
 ```bash
-cd vllm-inkling2-2x2080ti-nvfp4 && VENV=/home/ai/inkling2 MODEL=/home/ai/models/Inkling-2-Mini GPU=6,9 ./scripts/serve.sh
+VENV=<venv with vLLM> MODEL=<Inkling-2-Mini dir> GPU=<two cards> ./scripts/serve.sh
 python scripts/bench.py --port 8002
 python scripts/selfcheck.py --port 8002   # correctness + vision + speed gate, exits non-zero on failure
 ```
+
+Every knob is an environment variable with a portable default (`VENV` falls back to `<repo>/.venv`
+then `vllm` on `PATH`; `GPU` unset means "all visible cards"). On the reference host these were
+`VENV=/home/ai/inkling2 MODEL=/home/ai/models/Inkling-2-Mini GPU=6,9`.
+
+### Portability
+
+Nothing in `patches/` or `scripts/` hardcodes a host path, a user name, a virtualenv layout or a
+Python minor version:
+
+- `patches/apply.sh` takes `VLLM_DIR` and resolves it from `python -c 'import vllm, ...'`;
+  `patches/SHA256SUMS` uses paths relative to the package directory.
+- `scripts/setup_venv.sh` auto-detects a Python 3.12 that can `import torch` (`python3.12` →
+  `python3` → `python`), creates `<repo>/.venv` unless told otherwise, resolves site-packages via
+  `sysconfig` instead of assuming `lib/python3.12/`, and supports `ISOLATED=1` / `DRY_RUN=1`.
+- `scripts/serve.sh` decides the launcher from `VENV` → `<repo>/.venv` → `PATH`, and only exports
+  `CUDA_VISIBLE_DEVICES` when `GPU` is set.
+- The `2× 2080 Ti`, `/home/ai/...` and `--dtype half` specifics quoted under *Dependencies and
+  constraints* describe the **measured** environment, not a requirement of the patch itself.
 
 ---
 

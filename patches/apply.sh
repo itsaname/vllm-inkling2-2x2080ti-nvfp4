@@ -21,8 +21,12 @@ esac
 
 VLLM_DIR=${VLLM_DIR:-}
 if [ -z "$VLLM_DIR" ]; then
-  echo "set VLLM_DIR to the installed vllm package directory, e.g." >&2
-  echo "  VLLM_DIR=\$VENV/lib/python3.12/site-packages/vllm $0" >&2
+  cat >&2 <<'EOF'
+set VLLM_DIR to the installed vllm package directory, e.g.
+
+  VLLM_DIR=$(python -c 'import vllm, os; print(os.path.dirname(vllm.__file__))')
+  VLLM_DIR="$VLLM_DIR" ./apply.sh
+EOF
   exit 2
 fi
 [ -d "$VLLM_DIR/models/inkling2" ] || {

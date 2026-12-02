@@ -1,24 +1,44 @@
 #!/bin/bash
 # Launch recipe used for the numbers in ../README.md.
 #
-#   GPU=6,9 MODEL=/home/ai/models/Inkling-2-Mini ./serve.sh
+#   MODEL=/path/to/Inkling-2-Mini ./serve.sh
+#   VENV=~/venvs/inkling2 GPU=0,1 MODEL=/path/to/Inkling-2-Mini ./serve.sh
+#
+# Everything below is a default you can override; nothing is tied to a host.
+#   VENV   venv holding vLLM   (default: <repo>/.venv, then `vllm` on PATH)
+#   MODEL  the Inkling-2-Mini checkpoint directory   (required)
+#   GPU    CUDA_VISIBLE_DEVICES (default: unset -> all visible cards)
+#   PORT   HTTP port (default 8002), LEN max-model-len (8192), UTIL (0.90), TP (2)
 #
 # Two 22 GB cards are the minimum: a 19.5 GB checkpoint plus CUDA graphs
 # leaves no KV cache on a single card (TP=1 fails with
 # "No available memory for the cache blocks").
 set -euo pipefail
 
-VENV=${VENV:-/home/ai/inkling2}
-MODEL=${MODEL:?set MODEL to the Inkling-2-Mini folder}
-GPU=${GPU:-6,9}
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+: "${MODEL:?set MODEL to the Inkling-2-Mini checkpoint directory}"
 PORT=${PORT:-8002}
 LEN=${LEN:-8192}
 UTIL=${UTIL:-0.90}
 TP=${TP:-2}
 
-export CUDA_VISIBLE_DEVICES="$GPU"
+if [ -n "${VENV:-}" ]; then
+  VLLM_BIN="$VENV/bin/vllm"
+elif [ -x "$REPO/.venv/bin/vllm" ]; then
+  VLLM_BIN="$REPO/.venv/bin/vllm"
+elif command -v vllm >/dev/null 2>&1; then
+  VLLM_BIN=$(command -v vllm)
+else
+  echo "error: no vllm found -- set VENV=/path/to/venv, or create one with scripts/setup_venv.sh" >&2
+  exit 1
+fi
 
-exec "$VENV/bin/vllm" serve "$MODEL" \
+# Leave CUDA_VISIBLE_DEVICES alone unless the caller asked for specific cards.
+if [ -n "${GPU:-}" ]; then
+  export CUDA_VISIBLE_DEVICES="$GPU"
+fi
+
+exec "$VLLM_BIN" serve "$MODEL" \
   --served-model-name inkling2-mini \
   --tensor-parallel-size "$TP" \
   --max-model-len "$LEN" \

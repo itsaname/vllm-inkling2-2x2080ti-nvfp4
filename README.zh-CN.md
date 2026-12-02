@@ -96,6 +96,10 @@ VLLM_DIR="$VLLM_DIR" patches/apply.sh          # 或 patches/apply.sh --diff（�
 **与原始 wheel 相比恰好 24 个文件不同**，全部在 `models/inkling*/` 与 `platforms/cuda.py` 内；
 其余文件未改动，且无需重新编译（wheel 自带 sm_75 cubin）。
 
+还没有 venv 的话，`scripts/setup_venv.sh` 会建一个，且不绑定主机：自动挑第一个能 `import torch`
+的 Python ≥ 3.10（可用 `BASE_PY=...` 指定），默认建在 `<repo>/.venv`（可用 `VENV=...` 指定），
+支持 `ISOLATED=1`（完全自包含）与 `DRY_RUN=1`（只打印计划）。
+
 若 `pip` 解析到别的 vLLM 构建，补丁会带 fuzz 应用或直接失败：`0.34.0` 没有 `inkling2` 包，
 `dev17` 进一步把 bf16 写死（内联 `cvt.rn.bf16.f32` PTX）。
 
@@ -173,10 +177,28 @@ KV cache 为 12,828 token，8,192 上下文下并发上限 1.57×，因此更长
 ### 复现
 
 ```bash
-cd vllm-inkling2-2x2080ti-nvfp4 && VENV=/home/ai/inkling2 MODEL=/home/ai/models/Inkling-2-Mini GPU=6,9 ./scripts/serve.sh
+VENV=<装了 vLLM 的 venv> MODEL=<Inkling-2-Mini 目录> GPU=<两张卡> ./scripts/serve.sh
 python scripts/bench.py --port 8002
 python scripts/selfcheck.py --port 8002   # 正确性 + 视觉 + 速度门限，失败返回非零
 ```
+
+所有参数都是环境变量，默认值可移植（`VENV` 未给时依次回退到 `<repo>/.venv`、`PATH` 上的
+`vllm`；`GPU` 未给则不设置 `CUDA_VISIBLE_DEVICES`）。参考主机上用的是
+`VENV=/home/ai/inkling2 MODEL=/home/ai/models/Inkling-2-Mini GPU=6,9`。
+
+### 移植性
+
+`patches/` 与 `scripts/` 中没有任何主机路径、用户名、venv 布局或 Python 小版本号的硬编码：
+
+- `patches/apply.sh` 通过 `VLLM_DIR` 接收目标目录，可由 `python -c 'import vllm, ...'` 得出；
+  `patches/SHA256SUMS` 里的路径相对于 vllm 包目录，不含绝对路径。
+- `scripts/setup_venv.sh` 自动挑一个能 `import torch` 的 Python 3.12（`python3.12` → `python3` →
+  `python`），默认在 `<repo>/.venv` 建环境，用 `sysconfig` 解析 site-packages 而不再假定
+  `lib/python3.12/`，并支持 `ISOLATED=1`、`DRY_RUN=1`。
+- `scripts/serve.sh` 按 `VENV` → `<repo>/.venv` → `PATH` 选择启动器，只有显式给 `GPU` 时才
+  export `CUDA_VISIBLE_DEVICES`。
+- 「依赖与约束」一节里的 `2× 2080 Ti`、`/home/ai/...`、`--dtype half` 描述的是**实测环境**，
+  不是补丁本身的要求。
 
 ---
 
