@@ -1,0 +1,740 @@
+--- a/models/inkling/amd/sconv_swa_attn.py
++++ b/models/inkling/amd/sconv_swa_attn.py
+@@ -168,7 +168,7 @@
+         )
+         vllm_config = get_current_vllm_config()
+         self._dtype = vllm_config.model_config.dtype
+-        assert self._dtype == torch.bfloat16, (
++        assert self._dtype in (torch.bfloat16, torch.float16), (  # DSM sm75
+             f"sconv SWA cache supports bfloat16 only, got {self._dtype}"
+         )
+         # Register in the forward context so the runner enumerates this owner as
+--- a/models/inkling/nvidia/sconv_swa_attn.py
++++ b/models/inkling/nvidia/sconv_swa_attn.py
+@@ -173,7 +173,7 @@
+         )
+         vllm_config = get_current_vllm_config()
+         self._dtype = vllm_config.model_config.dtype
+-        assert self._dtype == torch.bfloat16, (
++        assert self._dtype in (torch.bfloat16, torch.float16), (  # DSM sm75
+             f"sconv SWA cache supports bfloat16 only, got {self._dtype}"
+         )
+         # Register in the forward context so the runner enumerates this owner as
+--- a/models/inkling2/nvidia/dspark.py
++++ b/models/inkling2/nvidia/dspark.py
+@@ -99,7 +99,7 @@
+     )
+     assert flashinfer_comm is not None and workspace is not None
+     assert workspace.backend == "mnnvl"
+-    assert x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
++    assert x.dtype == residual.dtype == norm.weight.dtype == torch.float16
+     assert x.shape == residual.shape and residual.is_contiguous()
+     flashinfer_trtllm_fused_allreduce_norm(
+         allreduce_in=x,
+@@ -487,7 +487,7 @@
+         """Finish sharing the target's normalized embeddings and LM head (its
+         `embed_tokens` and `lm_head` are aliased by `load_dspark_model`)
+         and derive the weights that depend on them."""
+-        assert self.lm_head is not None and self.lm_head.weight.dtype == torch.bfloat16
++        assert self.lm_head is not None and self.lm_head.weight.dtype == torch.float16
+         self.model.embed_norm = target_model.model.embed_norm
+         head = self.model.markov_head
+         head.rnn_bias = torch.empty_like(head.rnn_proj.bias, dtype=torch.float32)
+--- a/models/inkling2/nvidia/loop.py
++++ b/models/inkling2/nvidia/loop.py
+@@ -12,6 +12,7 @@
+ (and small batches at TP > 1 with its all-reduce); without sequence parallel.
+ """
+ 
++import os
+ from collections.abc import Sequence
+ 
+ import torch
+@@ -57,8 +58,8 @@
+         """fp32 `(T, D)` `dest` and `message` -> fp32 `(T, D)`."""
+         pair = torch.stack((dest, message), dim=1)
+         pair = pair * torch.rsqrt(pair.square().mean(-1, keepdim=True) + 1e-6)
+-        normalized = pair.to(torch.bfloat16).flatten(1)
+-        hidden = linear_k_groups(normalized, self.down_weight, torch.bfloat16)
++        normalized = pair.to(torch.float16).flatten(1)
++        hidden = linear_k_groups(normalized, self.down_weight, torch.float16)
+         gain = torch.mm(hidden, self.gain_weight.t(), out_dtype=torch.float32)
+         forget = torch.mm(hidden, self.forget_weight.t(), out_dtype=torch.float32)
+         return (1.0 - torch.tanh(forget)) * dest + torch.tanh(gain) * message
+@@ -84,12 +85,12 @@
+         # down (S, r, 2D) and [gain; forget] (S, 2D, r), bf16.
+         self.register_buffer(
+             "controller_down",
+-            torch.empty(streams, rank, 2 * width, dtype=torch.bfloat16),
++            torch.empty(streams, rank, 2 * width, dtype=torch.float16),
+             persistent=False,
+         )
+         self.register_buffer(
+             "controller_gain_forget",
+-            torch.empty(streams, 2 * width, rank, dtype=torch.bfloat16),
++            torch.empty(streams, 2 * width, rank, dtype=torch.float16),
+             persistent=False,
+         )
+         self.controllers = nn.ModuleDict(
+@@ -218,6 +219,24 @@
+         fp32 mixes they blend into). Returns the number of completed AttnRes
+         blocks after it and the mixes of its output with `next_query` through
+         `next_norm` (fp32 without it), the next visit's inputs."""
++        if os.environ.get("INKLING_LAYER_DBG") == "1":
++            import torch as _t
++            def _stat(_x):
++                if _x is None:
++                    return "None"
++                return (
++                    f"absmax={float(_x.abs().max()):.4g} "
++                    f"rms={float(_x.float().pow(2).mean().sqrt()):.4g} "
++                    f"nan={int(_t.isnan(_x).sum())} inf={int(_t.isinf(_x).sum())}"
++                )
++            _own = self.layers[i].conv_states[pass_idx]
++            _kc = getattr(_own, "kv_cache", None)
++            _ptr = f"0x{_kc.data_ptr():x} shape={tuple(_kc.shape)}" if _kc is not None else "None"
++            print(
++                f"[L] i={i} pass={pass_idx} "
++                f"in[{_stat(inputs)}] stack[{_stat(stack)}] cache[{_ptr}]",
++                flush=True,
++            )
+         layer = self.layers[i]
+         partial = stack[num_blocks]
+         owner = layer.conv_states[pass_idx]
+--- a/models/inkling2/nvidia/model.py
++++ b/models/inkling2/nvidia/model.py
+@@ -109,7 +109,7 @@
+         self,
+         hidden_size: int,
+         eps: float,
+-        out_dtype: torch.dtype | None = torch.bfloat16,
++        out_dtype: torch.dtype | None = torch.float16,
+         num_inputs: int = 1,
+     ) -> None:
+         super().__init__()
+@@ -680,7 +680,7 @@
+         per_item = -(-token_budget // max_batch_size)
+         pixels = torch.zeros(
+             (max_batch_size * per_item, side, side, 3),
+-            dtype=torch.bfloat16,
++            dtype=torch.float16,
+             device=device,
+         )
+         grid = [[1, 1, per_item]] * max_batch_size
+@@ -789,15 +789,13 @@
+                 raise ValueError(f"Unexpected checkpoint tensor: {name}")
+             param = params[name]
+             if param.dtype != weight.dtype:
+-                if ".mlp.experts." in name and weight.dtype == torch.bfloat16:
++                if ".mlp.experts." in name and weight.dtype == torch.float16:
+                     raise ValueError(
+                         f"{name}: BF16 expert weights are not supported; the "
+                         "Inkling2 experts are NVFP4 / MXFP8, as declared per "
+                         "tensor in the checkpoint's hf_quant_config.json"
+                     )
+-                raise ValueError(
+-                    f"{name}: checkpoint dtype {weight.dtype} != {param.dtype}"
+-                )
++                weight = weight.to(param.dtype)  # DSM-PATCH sm75: cast bf16->fp16
+             loader: Callable[..., None] = getattr(
+                 param, "weight_loader", default_weight_loader
+             )
+--- a/models/inkling2/nvidia/moe.py
++++ b/models/inkling2/nvidia/moe.py
+@@ -7,6 +7,7 @@
+ `model.llm.layers.N.mlp` map 1:1 to parameters.
+ """
+ 
++import os
+ from collections.abc import Callable, Sequence
+ from typing import Literal, Protocol
+ 
+@@ -74,7 +75,7 @@
+         self.topk = config.num_experts_per_tok
+         self.route_scale = config.route_scale
+         self.weight = nn.Parameter(
+-            torch.empty(num_experts, hidden, dtype=torch.bfloat16),
++            torch.empty(num_experts, hidden, dtype=torch.float16),
+             requires_grad=False,
+         )
+         self.bias = nn.Parameter(
+@@ -149,6 +150,8 @@
+         # Humming weights are repacked after loading.
+         self.sm100 = use_sm100_kernels()
+         self.sm120 = current_platform.is_device_capability_family(120)
++        if os.environ.get("INKLING_FORCE_TRITON_MOE") == "1":
++            self.sm120 = True  # DSM experiment: Triton experts instead of Humming
+         vllm_config = get_current_vllm_config_or_none()
+         self.humming_nvfp4 = (
+             self.sm120
+--- a/models/inkling2/nvidia/ops/activation.py
++++ b/models/inkling2/nvidia/ops/activation.py
+@@ -71,12 +71,18 @@
+     cols = start + 16 * b + 4 * i + j
+     pairs = tl.load(X.to(tl.pointer_type(tl.uint32)) + row * N + cols)
+     pairs = tl.reshape(tl.permute(pairs, (1, 0, 2)), (BLOCK,))
+-    gate = (pairs << 16).to(tl.float32, bitcast=True)
+-    up = (pairs & 0xFFFF0000).to(tl.float32, bitcast=True)
++    if X.dtype.element_ty == tl.bfloat16:
++        # bf16 -> fp32 by moving the 16 bits into the high half.
++        gate = (pairs << 16).to(tl.float32, bitcast=True)
++        up = (pairs & 0xFFFF0000).to(tl.float32, bitcast=True)
++    else:
++        # fp16 (sm75 fallback): unpack the two halves as fp16, not bf16.
++        gate = (pairs & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
++        up = ((pairs >> 16) & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+     sigmoid = _sigmoid_approx(gate)
+     gate = _softcap(gate, GATE_CAP)
+     up = _softcap(up, UP_CAP)
+-    return (((gate * sigmoid) * up) * gamma).to(tl.bfloat16).to(tl.float32)
++    return (((gate * sigmoid) * up) * gamma).to(X.dtype.element_ty).to(tl.float32)
+ 
+ 
+ @triton.jit
+--- a/models/inkling2/nvidia/ops/allreduce.py
++++ b/models/inkling2/nvidia/ops/allreduce.py
+@@ -180,11 +180,11 @@
+     assert num_tokens <= workspace.max_tokens(two_shot)
+     if x is not None:
+         assert x.is_contiguous() and x.shape == (num_tokens, d)
+-        assert x.dtype == torch.bfloat16
++        assert x.dtype == torch.float16
+     else:
+         assert combine is not None
+         down, src2dst = combine
+-        assert down.dtype == torch.bfloat16 and down.is_contiguous()
++        assert down.dtype == torch.float16 and down.is_contiguous()
+         assert src2dst.dtype == torch.int32 and src2dst.numel() % num_tokens == 0
+     for t in (residual, addend, last):
+         assert t is None or (t.is_contiguous() and t.shape == conv_out.shape)
+--- a/models/inkling2/nvidia/ops/attention_sm90.py
++++ b/models/inkling2/nvidia/ops/attention_sm90.py
+@@ -1,3 +1,4 @@
++import os
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Inkling2 relative-bias paged attention for Hopper and SM12x (Triton).
+@@ -257,6 +258,15 @@
+         tl.store(Out + part[:, None] * D + offs_d[None, :], o, mask=row_valid[:, None])
+ 
+ 
++def _is_inkling_sm75() -> bool:
++    """DSM-PATCH sm75: Turing has only 64 KiB of shared memory."""
++    try:
++        cap = current_platform.get_device_capability()
++        return cap is not None and cap.major < 8
++    except Exception:
++        return False
++
++
+ def _block_m(max_query_len: int, group: int) -> int:
+     rows = max_query_len * group
+     return 16 if rows <= 16 else 32 if rows <= 32 else 64 if rows <= 64 else 128
+@@ -315,6 +325,17 @@
+         lse = out
+     block_m = _block_m(max_query_len, group)
+     num_stages = 2
++    _cap = current_platform.get_device_capability()
++    if _cap is not None and _cap.major < 8:
++        # DSM-PATCH sm75: Turing has 64 KiB of shared memory.
++        block_m = min(block_m, 32)
++        num_stages = 1
++        if os.environ.get("INKLING_SM75_DEBUG"):
++            print(
++                f"[SM75] rel_attention block_m={block_m} stages={num_stages} "
++                f"max_q={max_query_len} group={group} head_dim={head_dim}",
++                flush=True,
++            )
+     if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+         # SM8x: software E4M3 decode at 2^-8 (K rescaled here, V in the
+         # kernel). Its extra registers spill at BLOCK_M 128, and at 64 with
+@@ -373,7 +394,12 @@
+         DRAFT=draft,
+         MODE=mode,
+         BLOCK_M=block_m,
+-        BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
++        # DSM-PATCH sm75: BLOCK_N=128 makes K+V need 64 KiB alone.
++        BLOCK_N=(
++            64
++            if _is_inkling_sm75()
++            else (64 if block_m >= 128 else 128 if block_m <= 32 else 64)
++        ),
+         num_warps=8 if block_m >= 128 else 4,
+         num_stages=num_stages,
+     )
+--- a/models/inkling2/nvidia/ops/conv_mix.py
++++ b/models/inkling2/nvidia/ops/conv_mix.py
+@@ -54,7 +54,7 @@
+     assert num_tokens > 0 and conv_out.is_contiguous()
+     assert x.shape[-2:] == (halo + num_tokens, d)
+     assert x.stride(-1) == 1 and x.stride(-2) == d
+-    assert x.dtype == torch.bfloat16
++    assert x.dtype == torch.float16
+     for t in (residual, addend, last):
+         assert t is None or (t.is_contiguous() and t.shape == conv_out.shape)
+     assert residual is None or addend is not None
+--- a/models/inkling2/nvidia/ops/dspark.py
++++ b/models/inkling2/nvidia/ops/dspark.py
+@@ -93,7 +93,7 @@
+     row = X + t * row_stride + col0
+     if NORM:
+         w_ptr = tl.where(is_q, Q_WEIGHT.to(tl.int64), K_WEIGHT.to(tl.int64)).to(
+-            tl.pointer_type(tl.bfloat16)
++            tl.pointer_type(tl.float16)
+         )
+         x = tl.load(row + d_ar).to(tl.float32)
+         ms = tl.sum(x * x, 0) / D
+@@ -102,15 +102,15 @@
+         w2 = tl.load(w_ptr + HALF + half_ar).to(tl.float32)
+         x1 = tl.load(row + half_ar).to(tl.float32) * inv * w1
+         x2 = tl.load(row + HALF + half_ar).to(tl.float32) * inv * w2
+-        x1 = x1.to(tl.bfloat16).to(tl.float32)
+-        x2 = x2.to(tl.bfloat16).to(tl.float32)
++        x1 = x1.to(tl.float16).to(tl.float32)
++        x2 = x2.to(tl.float16).to(tl.float32)
+     else:
+         x1 = tl.load(row + half_ar).to(tl.float32)
+         x2 = tl.load(row + HALF + half_ar).to(tl.float32)
+     o1 = x1 * cos - x2 * sin
+     o2 = x2 * cos + x1 * sin
+-    tl.store(row + half_ar, o1.to(tl.bfloat16))
+-    tl.store(row + HALF + half_ar, o2.to(tl.bfloat16))
++    tl.store(row + half_ar, o1.to(tl.float16))
++    tl.store(row + HALF + half_ar, o2.to(tl.float16))
+ 
+ 
+ def qk_norm_rope_(
+@@ -192,11 +192,11 @@
+     mask = cols < N
+     a = tl.load(A + row * stride_a + cols, mask, other=0).to(tl.float32)
+     b = tl.load(B + row * stride_b + cols, mask, other=0).to(tl.float32)
+-    x = (a + b).to(tl.bfloat16)
++    x = (a + b).to(tl.float16)
+     x = x / softcap
+     x = tldevice.tanh(x)
+     x = x * softcap
+-    tl.store(OUT + row * N + cols, x.to(tl.bfloat16), mask)
++    tl.store(OUT + row * N + cols, x.to(tl.float16), mask)
+ 
+ 
+ def add_softcap(a: torch.Tensor, b: torch.Tensor, softcap: float) -> torch.Tensor:
+@@ -235,8 +235,8 @@
+     cand = _round_bf16(tldevice.tanh(cand))
+     keep = _round_bf16(gate * state)
+     update = _round_bf16(_round_bf16(1.0 - gate) * cand)
+-    tl.store(OUT + row * RANK + c, (keep + update).to(tl.bfloat16))
+-    tl.store(LATENT + row * RANK + c, tldevice.tanh(out).to(tl.bfloat16))
++    tl.store(OUT + row * RANK + c, (keep + update).to(tl.float16))
++    tl.store(LATENT + row * RANK + c, tldevice.tanh(out).to(tl.float16))
+ 
+ 
+ def markov_gate(
+--- a/models/inkling2/nvidia/ops/ll_gemm_sm120.py
++++ b/models/inkling2/nvidia/ops/ll_gemm_sm120.py
+@@ -250,7 +250,7 @@
+         and x_q.ndim == 2
+         and 0 < x_q.shape[0] <= MAX_M
+         and x_q.shape == x_k.shape == x_v.shape
+-        and x_q.dtype == x_k.dtype == x_v.dtype == w.dtype == torch.bfloat16
++        and x_q.dtype == x_k.dtype == x_v.dtype == w.dtype == torch.float16
+         and x_q.stride(1) == x_k.stride(1) == x_v.stride(1) == w.stride(1) == 1
+         and current_platform.is_device_capability_family(120)
+     )
+@@ -346,14 +346,14 @@
+         shapes_ok
+         and x.is_cuda
+         and weight.device == x.device
+-        and x.dtype == weight.dtype == torch.bfloat16
++        and x.dtype == weight.dtype == torch.float16
+         and x.shape[-1] == weight.shape[-1]
+         and x.stride(-1) == weight.stride(-1) == 1
+         and 0 < m <= MAX_M
+         and (
+             bias is None
+             or (
+-                bias.dtype == torch.bfloat16
++                bias.dtype == torch.float16
+                 and bias.device == x.device
+                 and bias.stride(0) == 1
+             )
+--- a/models/inkling2/nvidia/ops/loop.py
++++ b/models/inkling2/nvidia/ops/loop.py
+@@ -46,7 +46,7 @@
+     assert dest.shape == message.shape and message.is_contiguous()
+     assert dest.stride(1) == d and dest.stride(2) == 1
+     assert dest.dtype == message.dtype == torch.float32
+-    out = message.new_empty((num_streams, num_tokens, 2 * d), dtype=torch.bfloat16)
++    out = message.new_empty((num_streams, num_tokens, 2 * d), dtype=torch.float16)
+     if num_tokens:
+         _pair_rms_norm_kernel[(num_streams, num_tokens)](
+             dest,
+@@ -111,7 +111,7 @@
+     assert gain_forget.shape == (num_streams, num_tokens, 2 * d)
+     assert gain_forget.is_contiguous() and gain_forget.dtype == torch.float32
+     assert norm_weight.shape == (num_streams, d) and norm_weight.stride(1) == 1
+-    out = message.new_empty((num_streams, num_tokens, d), dtype=torch.bfloat16)
++    out = message.new_empty((num_streams, num_tokens, d), dtype=torch.float16)
+     if num_tokens:
+         _blend_rms_norm_kernel[(num_streams, num_tokens)](
+             dest,
+--- a/models/inkling2/nvidia/ops/moe.py
++++ b/models/inkling2/nvidia/ops/moe.py
+@@ -1086,11 +1086,11 @@
+         # halo rows of a shard also into the next owner's.
+         owner = token // shard
+         local = token - owner * shard
+-        dst = tl.load(SlotBases + owner).to(tl.pointer_type(tl.bfloat16))
+-        tl.store(dst + (local + HALO_ROWS) * H + cols, acc.to(tl.bfloat16))
++        dst = tl.load(SlotBases + owner).to(tl.pointer_type(tl.float16))
++        tl.store(dst + (local + HALO_ROWS) * H + cols, acc.to(tl.float16))
+         if local >= shard - HALO_ROWS and (owner + 1) * shard < tokens:
+-            dst = tl.load(SlotBases + owner + 1).to(tl.pointer_type(tl.bfloat16))
+-            tl.store(dst + (local - shard + HALO_ROWS) * H + cols, acc.to(tl.bfloat16))
++            dst = tl.load(SlotBases + owner + 1).to(tl.pointer_type(tl.float16))
++            tl.store(dst + (local - shard + HALO_ROWS) * H + cols, acc.to(tl.float16))
+     else:
+         tl.store(Out + token * H + cols, acc)
+ 
+--- a/models/inkling2/nvidia/ops/moe_humming.py
++++ b/models/inkling2/nvidia/ops/moe_humming.py
+@@ -58,7 +58,7 @@
+             nvfp4=True,
+             input_schema=ModeloptNvfp4InputSchema(
+                 quant_algo="NVFP4", dynamic=True
+-            ).to_humming_schema(torch.bfloat16),
++            ).to_humming_schema(torch.float16),
+         )
+ 
+     def bmm(
+--- a/models/inkling2/nvidia/ops/moe_sm120.py
++++ b/models/inkling2/nvidia/ops/moe_sm120.py
+@@ -79,7 +79,7 @@
+     exponents = exponents.to(tl.uint32)
+     scales = tl.where(exponents == 0, 0x00400000, exponents << 23)
+     scales = scales.to(tl.float32, bitcast=True)
+-    return (values.to(tl.float32) * scales).to(tl.bfloat16)
++    return (values.to(tl.float32) * scales).to(tl.float16)
+ 
+ 
+ @triton.jit
+@@ -151,7 +151,7 @@
+     acc = acc * tl.load(ExpertScale + expert)
+     tl.store(
+         Out + rows[None, :].to(tl.int64) * N + cols[:, None],
+-        acc.to(tl.bfloat16),
++        acc.to(tl.float16),
+         row_mask[None, :] & col_mask[:, None],
+     )
+ 
+@@ -178,7 +178,7 @@
+             block_n, block_t, num_warps = 128, 64, 4
+         else:
+             block_n, block_t, num_warps = 256, 128, 8
+-        out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
++        out = torch.empty((plan.rows, n), dtype=torch.float16, device=act.device)
+         _mxfp8_gemm[
+             (triton.cdiv(n, block_n), plan.max_ctas * triton.cdiv(plan.tile, block_t))
+         ](
+@@ -209,7 +209,7 @@
+         block_m = 128
+         block_n = 128 if plan.tile >= 256 else 64
+         num_warps = 8
+-    out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
++    out = torch.empty((plan.rows, n), dtype=torch.float16, device=act.device)
+     _expert_gemm[
+         (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
+     ](
+--- a/models/inkling2/nvidia/ops/moe_sm90.py
++++ b/models/inkling2/nvidia/ops/moe_sm90.py
+@@ -8,6 +8,7 @@
+ `ops.moe.combine` sums them with the identity `src2dst` (-1: not local).
+ """
+ 
++import os
+ import json
+ from typing import TYPE_CHECKING
+ 
+@@ -126,7 +127,7 @@
+     start = tl.program_id(1) * BLOCK
+     gamma = tl.load(Weights + row)
+     values = _situ(GateUp, row, start, gamma, N, BLOCK, GATE_CAP, UP_CAP)
+-    tl.store(Out + row * N + start + tl.arange(0, BLOCK), values.to(tl.bfloat16))
++    tl.store(Out + row * N + start + tl.arange(0, BLOCK), values.to(Out.dtype.element_ty))
+ 
+ 
+ def swiglu(
+@@ -142,7 +143,7 @@
+     rows, n = gate_up.shape[0], gate_up.shape[1] // 2
+     block = 256 if n % 256 == 0 else 128
+     assert n % block == 0
+-    out = torch.empty((rows, n), dtype=torch.bfloat16, device=gate_up.device)
++    out = torch.empty((rows, n), dtype=gate_up.dtype, device=gate_up.device)
+     _swiglu_kernel[(rows, n // block)](
+         gate_up,
+         weights,
+@@ -157,6 +158,17 @@
+     return out
+ 
+ 
++
++def _inkling_compute_dtype() -> torch.dtype:
++    """DSM-PATCH sm75: compute dtype from the model config (fp16 on Turing)."""
++    try:
++        from vllm.config import get_current_vllm_config
++
++        return get_current_vllm_config().model_config.dtype
++    except Exception:
++        return torch.float16
++
++
+ class HummingExperts:
+     """Humming tensors and kernel configs of the two expert projections.
+ 
+@@ -203,7 +215,7 @@
+                 tensors=tensors,
+                 shape_n_stacks=[n],
+                 shape_k_stacks=[k],
+-                param_dtype=torch.bfloat16,
++                param_dtype=_inkling_compute_dtype(),
+                 num_experts=num_experts,
+             )
+             config, tensors = prepare_and_transform_humming_tensors(
+@@ -215,7 +227,7 @@
+                 input_schema=input_schema or HummingInputSchema(),
+                 weight_schema=schema,
+                 num_experts=num_experts,
+-                torch_dtype=torch.bfloat16,
++                torch_dtype=_inkling_compute_dtype(),
+                 device=weight.device,
+             )
+             assert config.shape_n == n and config.shape_k == k, (n, k)
+@@ -263,10 +275,10 @@
+         config = self.configs[name]
+         tensors = self.tensors[name]
+         out = torch.empty(
+-            (rows, config.shape_n), dtype=torch.bfloat16, device=inputs.device
++            (rows, config.shape_n), dtype=inputs.dtype, device=inputs.device
+         )
+         sorted_ids, expert_ids, num_tokens_padded = alignment
+-        return humming_forward(
++        _res = humming_forward(
+             config,
+             inputs=inputs,
+             weight=tensors["weight"],
+@@ -282,6 +294,22 @@
+             compute_config=self.compute_config,
+             tuning_config=self.tuning_strs[name],
+         )
++        if os.environ.get("INKLING_DEBUG_NAN") == "1":
++            _seen = getattr(self, "_nan_dbg_names", None)
++            if _seen is None:
++                _seen = set()
++                self._nan_dbg_names = _seen
++            if name in _seen:
++                return _res
++            _seen.add(name)
++            print(
++                f"[DBG] {name} shape={tuple(_res.shape)} dtype={_res.dtype} "
++                f"K={config.shape_k} N={config.shape_n} "
++                f"nan={int(torch.isnan(_res).sum())} inf={int(torch.isinf(_res).sum())} "
++                f"absmax={float(_res.abs().max()):.4g}",
++                flush=True,
++            )
++        return _res
+ 
+     def __call__(
+         self,
+--- a/models/inkling2/nvidia/ops/seq_parallel.py
++++ b/models/inkling2/nvidia/ops/seq_parallel.py
+@@ -110,7 +110,7 @@
+         numel = 1
+         for s in shape:
+             numel *= s
+-        return self.buffer[offset : offset + 2 * numel].view(torch.bfloat16).view(shape)
++        return self.buffer[offset : offset + 2 * numel].view(torch.float16).view(shape)
+ 
+     def shard(self, num_tokens: int) -> tuple[int, int, int]:
+         """This rank's tokens `[begin, end)` and the shard capacity."""
+@@ -135,7 +135,7 @@
+         halo = min(begin, 3)
+         out = torch.empty(
+             (end - begin + halo, self.hidden_size),
+-            dtype=torch.bfloat16,
++            dtype=torch.float16,
+             device=self.epochs.device,
+         )
+         torch.ops._C.inkling2_reduce_scatter(
+--- a/models/inkling2/nvidia/ops/trtllm_bmm.py
++++ b/models/inkling2/nvidia/ops/trtllm_bmm.py
+@@ -307,7 +307,7 @@
+     """
+     nvfp4 = weight.dtype == torch.uint8
+     n = weight.shape[1]
+-    out = operand(plan.rows, n, dtype=torch.bfloat16, device=act.device)
++    out = operand(plan.rows, n, dtype=torch.float16, device=act.device)
+     m = plan.max_ctas
+     _module()[0].bmm_run(
+         nvfp4,
+--- a/models/inkling2/nvidia/ops/vision.py
++++ b/models/inkling2/nvidia/ops/vision.py
+@@ -24,16 +24,11 @@
+ 
+ @triton.jit
+ def _bf16(x):
+-    # Round to bf16 and back; inline asm keeps Triton from folding the casts.
+-    rounded = tl.inline_asm_elementwise(
+-        "cvt.rn.bf16.f32 $0, $1;",
+-        "=h,f",
+-        [x],
+-        dtype=tl.bfloat16,
+-        is_pure=True,
+-        pack=1,
+-    )
+-    return rounded.to(tl.float32)
++    # DSM-PATCH sm75: Turing has no bf16 PTX. Round to bf16 precision with
++    # integer bit ops (round-half-to-even on the 16 high bits), then back to f32.
++    xi = x.to(tl.uint32, bitcast=True)
++    rounded = (xi + 0x7FFF + ((xi >> 16) & 1)) & 0xFFFF0000
++    return rounded.to(tl.float32, bitcast=True)
+ 
+ 
+ @triton.jit
+--- a/models/inkling2/nvidia/sconv.py
++++ b/models/inkling2/nvidia/sconv.py
+@@ -268,7 +268,7 @@
+         )
+         cache = torch.empty(
+             (1, owner.num_kv_heads, owner.block_size, owner.head_size),
+-            dtype=torch.bfloat16,
++            dtype=torch.float16,
+             device=positions.device,
+         )
+         return metadata, cache, owner.block_size
+--- a/models/inkling2/nvidia/vision.py
++++ b/models/inkling2/nvidia/vision.py
+@@ -47,7 +47,7 @@
+     cls = (
+         _SM120Linear if current_platform.is_device_capability_family(120) else nn.Linear
+     )
+-    return cls(in_features, out_features, bias=bias, dtype=torch.bfloat16)
++    return cls(in_features, out_features, bias=bias, dtype=torch.float16)
+ 
+ 
+ class VisionMetadata(NamedTuple):
+@@ -63,6 +63,25 @@
+     max_seqlen: int
+ 
+ 
++
++def _sdpa_varlen(q, k, v, cu_seqlens, scale):
++    """DSM-PATCH sm75: varlen attention via torch SDPA (no FA2 on Turing)."""
++    import torch.nn.functional as _F
++
++    cu = cu_seqlens.tolist()
++    outs = []
++    for i in range(len(cu) - 1):
++        s, e = cu[i], cu[i + 1]
++        if e <= s:
++            continue
++        qi = q[s:e].transpose(0, 1).unsqueeze(0)
++        ki = k[s:e].transpose(0, 1).unsqueeze(0)
++        vi = v[s:e].transpose(0, 1).unsqueeze(0)
++        oi = _F.scaled_dot_product_attention(qi, ki, vi, scale=scale, is_causal=False)
++        outs.append(oi.squeeze(0).transpose(0, 1))
++    return torch.cat(outs, dim=0) if outs else q
++
++
+ class Inkling2VisionAttention(nn.Module):
+     def __init__(self, width: int, num_heads: int) -> None:
+         super().__init__()
+@@ -83,6 +102,10 @@
+             softmax_scale=self.head_dim**-0.5,
+             causal=False,
+         )
++        _cap = current_platform.get_device_capability()
++        if _cap is not None and _cap.major < 8:
++            out = _sdpa_varlen(q, k, v, metadata.cu_seqlens, self.head_dim**-0.5)
++            return self.out_proj(out.view(hidden.shape))
+         if use_sm100_kernels():
+             # Built only for SM100 CUDA targets, so imported where it runs.
+             from vllm.third_party.tml_fa4 import flash_attn_varlen_func as fa4
+@@ -109,16 +132,16 @@
+ class Inkling2VisionLayerScale(nn.Module):
+     def __init__(self, width: int) -> None:
+         super().__init__()
+-        self.gamma = nn.Parameter(torch.empty(width, dtype=torch.bfloat16))
++        self.gamma = nn.Parameter(torch.empty(width, dtype=torch.float16))
+ 
+ 
+ class Inkling2VisionLayer(nn.Module):
+     def __init__(self, config: Mapping[str, Any]) -> None:
+         super().__init__()
+         width, eps = config["hidden_size"], config["layer_norm_eps"]
+-        self.ln_1 = nn.LayerNorm(width, eps=eps, dtype=torch.bfloat16)
++        self.ln_1 = nn.LayerNorm(width, eps=eps, dtype=torch.float16)
+         self.self_attn = Inkling2VisionAttention(width, config["num_attention_heads"])
+-        self.ln_2 = nn.LayerNorm(width, eps=eps, dtype=torch.bfloat16)
++        self.ln_2 = nn.LayerNorm(width, eps=eps, dtype=torch.float16)
+         self.mlp = Inkling2VisionMLP(width, int(width * config["mlp_ratio"]))
+         self.ls_1 = Inkling2VisionLayerScale(width)
+         self.ls_2 = Inkling2VisionLayerScale(width)
+@@ -148,11 +171,11 @@
+             3 * config["native_patch_size"] ** 2, width, bias=False
+         )
+         self.position_embedding = nn.Parameter(
+-            torch.empty(grid * grid, width, dtype=torch.bfloat16)
++            torch.empty(grid * grid, width, dtype=torch.float16)
+         )
+-        self.class_embedding = nn.Parameter(torch.empty(width, dtype=torch.bfloat16))
++        self.class_embedding = nn.Parameter(torch.empty(width, dtype=torch.float16))
+         self.cls_position_embedding = nn.Parameter(
+-            torch.empty(width, dtype=torch.bfloat16)
++            torch.empty(width, dtype=torch.float16)
+         )
+ 
+ 
+@@ -161,7 +184,7 @@
+         super().__init__()
+         self.embeddings = Inkling2VisionEmbeddings(config)
+         self.ln_pre = nn.LayerNorm(
+-            config["hidden_size"], eps=config["layer_norm_eps"], dtype=torch.bfloat16
++            config["hidden_size"], eps=config["layer_norm_eps"], dtype=torch.float16
+         )
+         self.layers = nn.ModuleList(
+             Inkling2VisionLayer(config) for _ in range(config["num_hidden_layers"])
+@@ -241,7 +264,7 @@
+ 
+     def forward(self, pixels: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+         side = self.patch_size * self.merge_size
+-        assert pixels.dtype == torch.bfloat16
++        pixels = pixels.to(self.backbone.ln_pre.weight.dtype)
+         assert pixels.shape[1:] == (side, side, 3)
+         grid = grid_thw.tolist()
+         assert all(t == 1 for t, _, _ in grid)
+--- a/models/inkling2/quant_config.py
++++ b/models/inkling2/quant_config.py
+@@ -39,11 +39,11 @@
+ 
+     @classmethod
+     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+-        return [torch.bfloat16]
++        return [torch.bfloat16, torch.float16]
+ 
+     @classmethod
+     def get_min_capability(cls) -> int:
+-        return 80
++        return 75
+ 
+     @staticmethod
+     def get_config_filenames() -> list[str]:
+--- a/platforms/cuda.py
++++ b/platforms/cuda.py
+@@ -697,7 +697,7 @@
+     @classmethod
+     def check_if_supports_dtype(cls, dtype: torch.dtype):
+         if dtype == torch.bfloat16:  # noqa: SIM102
+-            if not cls.has_device_capability(80):
++            if not cls.has_device_capability(75):  # DSM-PATCH: allow sm75
+                 capability = cls.get_device_capability()
+                 gpu_name = cls.get_device_name()
+ 

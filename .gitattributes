@@ -1,0 +1,9 @@
+# Shell scripts and Python must stay LF; a CRLF checkout breaks `bash` and `patch`.
+* text=auto eol=lf
+*.sh      text eol=lf
+*.py      text eol=lf
+*.diff    text eol=lf
+*.md      text eol=lf
+LICENSE   text eol=lf
+NOTICE    text eol=lf
+SHA256SUMS text eol=lf

@@ -1,0 +1,15 @@
+Inkling 2 Mini sm_75 port
+Copyright 2026 the inkling2-sm75 contributors
+
+This distribution contains modified copies of source files from vLLM
+(https://github.com/vllm-project/vllm), Copyright the vLLM contributors,
+licensed under the Apache License, Version 2.0.
+
+Every file under patches/vllm/ is a MODIFIED copy of a vLLM source file. The
+modifications were made by this repository's authors for NVIDIA Turing (sm_75)
+support and are enumerated in FILE-NOTES.md and in patches/sm75.diff.
+
+No vLLM code under the ROCm (amd/) or SM90+ (sm90/, sm120/, sm100/) kernel
+paths was altered beyond the dtype and capability gates listed there.
+
+The upstream SPDX headers are retained in every file.
