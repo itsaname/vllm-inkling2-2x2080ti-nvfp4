@@ -8,14 +8,35 @@ FP16，TP=2。
 上游 vLLM 仅支持 Hopper 及以上架构。本仓库即 sm_75 移植：补丁、启动配方、实测数据，以及
 必须修掉的那个数值缺陷。
 
-| | |
-|---|---|
-| 模型 | Inkling 2 Mini，`quant_method: modelopt`、`quant_algo: NVFP4` |
-| 运行环境 | 2× RTX 2080 Ti 22 GB，150 W 上限，TP=2，8,192 上下文 |
-| 性能 | decode 66.4 tok/s，prefill 约 1.7k tok/s（见[实测结果](#实测结果)） |
-| 补丁规模 | 24 个文件、740 行 diff，无需重编译（wheel 自带 sm_75 cubin） |
+## 性能
 
-### 实际跑的精度
+测试条件：2× RTX 2080 Ti 22 GB（sm_75）、TP=2、`--dtype half`、**每卡 150 W 功耗上限**、
+fp8 KV cache、开启 CUDA graph。两列是同一模型、同一套参数，只换了内核代次。
+
+| | 上一版内核（Triton） | 当前版本（CUDA/WMMA + cuBLAS，warps=8） | 提升 |
+|---|---|---|---|
+| **Prefill @ 4K** | 1,296 tok/s | **3,282 tok/s** | **2.5 倍** |
+| **Prefill @ 8K** | 1,138 tok/s | **3,154 tok/s** | **2.8 倍** |
+| **Prefill @ 28K** | 668 tok/s | **2,425 tok/s** | **3.6 倍** |
+| **Prefill @ 118K** | 233 tok/s | **519 tok/s** | **2.2 倍**（仅 warps 一项；CUDA 内核未测到该长度） |
+| **Decode**（单流） | 67.0 tok/s | **78.4 tok/s** | **+17%** |
+| **并发** | — | 4 并发聚合 141 tok/s | — |
+
+该内核下 262K token 上下文可用（needle 在 50% 与 95% 深度均通过）。
+
+提升是逐步叠出来的，顺序即实际调试顺序（每步都是针对上一步的独立 A/B）：
+
+| 步骤 | 改动 | Prefill @4K | @28K | @118K |
+|---|---|---|---|---|
+| 0 | 上一版内核（Triton，warps=4） | 1,296 | 668 | 233 |
+| 1 | sm75 上 `num_warps` 4 → 8 | 1,932（+49%） | 1,253（+88%） | 519（**+123%**） |
+| 2 | K 组 GEMM 改走 cuBLAS 张量核 | 2,447（+27%） | 1,428（+14%） | — |
+| 3 | 手写 CUDA/WMMA 注意力内核 | 3,282（+33%） | 2,425（+69%） | 未测 |
+
+`num_warps` 8 与 cuBLAS 路径**默认开启**；CUDA 注意力内核需 `INKLING_SM75_CUDA_ATTN=1` 显式开启。
+第 2、3 步是在第 1 步已生效的前提下测的，百分比是相对上一行，不是相对第 0 行。
+
+## 实际跑的精度
 
 | 组件 | 精度 |
 |---|---|
@@ -29,6 +50,10 @@ FP16，TP=2。
 kernel、而不能反量化成 bf16 的原因。
 
 > English version: **[README.md](README.md)**
+
+**目录** —— [性能](#性能) · [根因](#根因) · [安装](#安装) ·
+[实测结果](#实测结果) · [改动清单](#改动清单) · [已排除项](#已排除项) · [仓库结构](#仓库结构) ·
+[依赖与约束](#依赖与约束) · [社区参考](#社区参考) · [许可](#许可)
 
 ---
 
@@ -83,18 +108,23 @@ else:
 本移植只针对 vLLM `0.35.0rc1.dev12+g5605981e2`（版本锁定的原因见「平台约束」）。
 
 ```bash
-# 1. 在已有 torch / triton / humming-kernels 的 Python 3.12 环境里装 vLLM
+# 1. 在已有 torch / triton / humming-kernels 的 Python ≥ 3.10 环境里装 vLLM
 pip install --no-deps --pre --index-url https://wheels.vllm.ai/nightly \
     "vllm==0.35.0rc1.dev12+g5605981e2"
 
-# 2. 打上移植：24 个整文件替换
+# 2. 打上移植：27 个整文件替换 + CUDA 内核二进制
 VLLM_DIR=$(python -c 'import vllm, os; print(os.path.dirname(vllm.__file__))')
 VLLM_DIR="$VLLM_DIR" patches/apply.sh          # 或 patches/apply.sh --diff（用 sm75.diff）
 ```
 
 `apply.sh` 最后会用 `patches/SHA256SUMS` 校验：这与下文所有数字的实测树逐字节一致。
-**与原始 wheel 相比恰好 24 个文件不同**，全部在 `models/inkling*/` 与 `platforms/cuda.py` 内；
-其余文件未改动，且无需重新编译（wheel 自带 sm_75 cubin）。
+**与原始 wheel 相比共 28 个文件不同**——`models/inkling*/` 下 27 个、`platforms/cuda.py` 一个门控——
+外加一个二进制资产 `rel_attn_sm75.cubin`，放在加载它的模块所在目录。其余文件未改动，且无需
+重编译 vLLM（wheel 自带 `_C` / `_moe_C` 的 sm_75 cubin，注意力 cubin 是预编译的）。
+
+`.cubin` 是构建产物，但**可精确复现**：用 `nvcc -arch=sm_75 -O3 -cubin` 重编仓库里的源码，
+得到逐字节相同的文件（已验证）。源码与二进制都入库，可以审源码、跑二进制。`--diff` 模式只打
+`.py` 侧改动、另行复制二进制（diff 无法承载）。
 
 还没有 venv 的话，`scripts/setup_venv.sh` 会建一个，且不绑定主机：自动挑第一个能 `import torch`
 的 Python ≥ 3.10（可用 `BASE_PY=...` 指定），默认建在 `<repo>/.venv`（可用 `VENV=...` 指定），
@@ -126,12 +156,11 @@ VLLM_DIR="$VLLM_DIR" patches/apply.sh          # 或 patches/apply.sh --diff（�
 
 | 项 | 值 |
 |---|---|
-| 显卡 | 2× 2080 Ti，各 22 GB，sm_75，150 W 功耗上限 |
+| 显卡 | 2× 2080 Ti，各 22 GB，sm_75，**150 W 功耗上限** |
 | 服务参数 | `--tensor-parallel-size 2 --dtype half --max-model-len 8192 --gpu-memory-utilization 0.90` |
 | 软件 | vLLM `0.35.0rc1.dev12+g5605981e2`、torch 2.14.0+cu130、triton 3.8.0、humming-kernels 0.1.19 |
 | Decode | 128 输出 token，`temperature=0`，`ignore_eos=true`，丢弃 1 次预热 |
 | Prefill | `max_tokens=1`，同长度预热丢弃，计时请求使用另一段随机提示 |
-| 基线 | 同机现网 `qwen3.8` TP=2 |
 
 每次计时请求使用唯一随机提示词，前缀缓存不参与 prefill 计时。
 
@@ -144,15 +173,17 @@ VLLM_DIR="$VLLM_DIR" patches/apply.sh          # 或 patches/apply.sh --diff（�
 | 3 | 128 | 1.92 s | 66.6 |
 | | | 均值 | **66.4** |
 
-基线 49–56 tok/s，提升约 20%。
+这是 2026-12-03 优化开始前的 Triton 内核数字；当前内核为 78.4 tok/s。
 
 ### Prefill
 
-| 提示 token 数 | 耗时 | tok/s | 基线（对应上下文） |
-|---:|---:|---:|---|
-| 1,506 | 0.865 s | 1,740 | 1,130 @4k |
-| 3,042 | 2.049 s | 1,485 | 1,073 @12k |
-| 5,787 | 4.489 s | 1,289 | 1,050 @24k |
+| 提示 token 数 | 耗时 | tok/s |
+|---:|---:|---:|
+| 1,506 | 0.865 s | 1,740 |
+| 3,042 | 2.049 s | 1,485 |
+| 5,787 | 4.489 s | 1,289 |
+
+同样是 Triton 内核的数字。当前内核在 4K 上为 3,282 tok/s。
 
 ### 长上下文 Decode
 
@@ -160,7 +191,7 @@ VLLM_DIR="$VLLM_DIR" patches/apply.sh          # 或 patches/apply.sh --diff（�
 |---:|---:|---:|---:|
 | 5,674 | 128 | 2.21 s | 58.0 |
 
-相对短上下文（66.4 tok/s）下降 13%，仍高于基线 49–56 tok/s。
+相对短上下文的 Triton 数字（66.4 tok/s）下降 13%。
 
 ### 并发
 
@@ -174,6 +205,42 @@ VLLM_DIR="$VLLM_DIR" patches/apply.sh          # 或 patches/apply.sh --diff（�
 KV cache 为 12,828 token，8,192 上下文下并发上限 1.57×，因此更长的上下文无法并行。
 未测量：DSpark 投机解码（全程关闭）。
 
+### sm75 优化（2026-12-03）
+
+上面几张表是基础移植。之后又找到并收入了四项优化，每项都是在同一主机、fp8 KV、CUDA graph
+开启下，针对上一步做的独立 A/B。
+
+| 改动 | 做了什么 | 实测（prefill tok/s，另注除外） |
+|---|---|---|
+| sm75 `num_warps` 4 → 8 | Triton 分块形状，已设为 sm75 默认 | 4K 1,296 → 1,932（**+49%**）、16K 882 → 1,541（+75%）、28K 668 → 1,253（+88%）、118K 233 → 519（**+123%**） |
+| K 组 GEMM 改走 cuBLAS | `_k_group_kernel` 原占 prefill GPU 时间 17.3% 且跑在 CUDA 核上；cuBLAS 用张量核。`INKLING_SM75_CUBLAS_LKG=0` 可回退 | 4K 1,932 → 2,447（+27%）、8K 1,847 → 2,222（+20%）、28K 1,253 → 1,428（+14%）、decode 67.0 → 78.4（**+17%**） |
+| CUDA/WMMA 注意力内核 | 替换 Triton prefill 注意力（原占 44.9%，且只有 FFMA）。需 `INKLING_SM75_CUDA_ATTN=1` 显式开启 | 2K 2,318 → 2,842（+23%）、4K 2,472 → 3,282（+33%）、8K 2,217 → 3,154（+42%）、28K 1,435 → 2,425（**+69%**）；decode 78.1 → 79.2（持平） |
+
+CUDA 内核在真实批次上（2047 token、window 1024、fp8 分页 KV）的数值核对：
+`max|out - ref| = 7.8e-4`（参考量级 8.95），3,144,192 个元素中 0 个超过 1e-3，`lse` 最大差 5e-6。
+decode 内核（split-KV + combine）与 torch 参考对比在 bf16 舍入量级（最大 6e-5）。
+
+**为什么需要自己写 CUDA 内核：** sm_75 上 Triton 3.8 不生成 `mma.sync`，注意力和 K 组 GEMM
+全部跑在 CUDA 核上；`nvcc` + `nvcuda::wmma` 会生成张量核指令。该内核源码在
+`patches/cuda/rel_attn_sm75.cu`，编译为 `patches/vllm/.../rel_attn_sm75.cubin`。
+它通过 CUDA **driver API** 启动，因而与 torch 共用上下文和流——这正是它能被 CUDA graph
+捕获的原因（静态链接 cudart 会报 `invalid device context`）。
+
+三项互相叠加：上表 CUDA 注意力的数字是在 warps=8 与 cuBLAS 都已开启的情况下测的。
+累积收益**不是**各列相乘，请针对自己的配置实测。
+
+### 上下文与 KV（2026-12-03）
+
+- **262K 上下文可用**：`--max-model-len 262144` 得到 267,629 token 的 KV 池。实测 TTFT：
+  200K → 250 s（800 tok/s）、240K → 346 s（693）、260K → 401 s（648）。硬顶是 KV 池而非模型：
+  `config.json` 里既无 `max_position_embeddings` 也无 `rope_scaling`。
+- **200K 以上 decode 仍约 77 tok/s**，因为 24 层里有 20 层只读窗口内的 key。
+- **滑窗 KV 早已生效**：vLLM 按"每层都是全注意力"上报容量，但实际只有 4/24 层是全注意力。
+  用唯一前缀实测，8 路 26K 并发同时持有 209,600 个活 token，而上报容量仅 56,186——
+  **是标称容量的 3.7 倍**，且零抢占。（用相同前缀测并发会得到无意义结果：那是 radix cache
+  命中，不是 KV 容量。）
+- `block_size` 128 起不来；256 能跑但比 64 慢约 10%。保持 64。
+
 ### 复现
 
 ```bash
@@ -182,30 +249,29 @@ python scripts/bench.py --port 8002
 python scripts/selfcheck.py --port 8002   # 正确性 + 视觉 + 速度门限，失败返回非零
 ```
 
-所有参数都是环境变量，默认值可移植（`VENV` 未给时依次回退到 `<repo>/.venv`、`PATH` 上的
-`vllm`；`GPU` 未给则不设置 `CUDA_VISIBLE_DEVICES`）。参考主机上用的是
-`VENV=/home/ai/inkling2 MODEL=/home/ai/models/Inkling-2-Mini GPU=6,9`。
+参考主机上第一行用的是
+`VENV=/home/ai/inkling2 MODEL=/home/ai/models/Inkling-2-Mini GPU=6,9 ./scripts/serve.sh`。
 
 ### 移植性
 
-`patches/` 与 `scripts/` 中没有任何主机路径、用户名、venv 布局或 Python 小版本号的硬编码：
+所有入口都是参数化的；`patches/` 与 `scripts/` 中没有任何主机路径、用户名、venv 布局或
+Python 小版本号的硬编码。
 
-- `patches/apply.sh` 通过 `VLLM_DIR` 接收目标目录，可由 `python -c 'import vllm, ...'` 得出；
-  `patches/SHA256SUMS` 里的路径相对于 vllm 包目录，不含绝对路径。
-- `scripts/setup_venv.sh` 自动挑一个能 `import torch` 的 Python 3.12（`python3.12` → `python3` →
-  `python`），默认在 `<repo>/.venv` 建环境，用 `sysconfig` 解析 site-packages 而不再假定
-  `lib/python3.12/`，并支持 `ISOLATED=1`、`DRY_RUN=1`。
-- `scripts/serve.sh` 按 `VENV` → `<repo>/.venv` → `PATH` 选择启动器，只有显式给 `GPU` 时才
-  export `CUDA_VISIBLE_DEVICES`。
-- 「依赖与约束」一节里的 `2× 2080 Ti`、`/home/ai/...`、`--dtype half` 描述的是**实测环境**，
-  不是补丁本身的要求。
+| 脚本 | 约定 |
+|---|---|
+| `patches/apply.sh` | 目标目录由 `VLLM_DIR` 传入；`SHA256SUMS` 里的路径相对于 vllm 包目录 |
+| `scripts/setup_venv.sh` | `BASE_PY` 自动探测（≥ 3.10 且能 `import torch`，可用 `BASE_PY=` 覆盖）；`VENV` 默认 `<repo>/.venv`；site-packages 由 `sysconfig` 解析而非假定 `lib/python3.X/`；`ISOLATED=1`、`DRY_RUN=1` |
+| `scripts/serve.sh` | 启动器按 `VENV` → `<repo>/.venv` → `PATH` 选择；只有给了 `GPU` 才 export `CUDA_VISIBLE_DEVICES` |
+
+「依赖与约束」一节里的 `2× 2080 Ti`、`/home/ai/...`、`--dtype half` 描述的是**实测环境**，
+不是补丁本身的要求。仅支持 Linux/macOS；venv 布局、Triton 与 CUDA 运行时在 Windows 上未测试。
 
 ---
 
 ## 改动清单
 
-共 **24 个文件**，全部位于 `models/inkling*/` 与 `platforms/cuda.py`。逐文件说明与取舍见
-[FILE-NOTES.md](FILE-NOTES.md)；机械性替换的文件在该文件中单独标注。
+共 **27 个 Python 文件 + 1 个 cubin**，全部位于 `models/inkling*/` 与 `platforms/cuda.py`。
+逐文件说明与取舍见 [FILE-NOTES.md](FILE-NOTES.md)；机械性替换的文件在该文件中单独标注。
 
 | 位置 | 改动 |
 |---|---|
@@ -214,30 +280,54 @@ python scripts/selfcheck.py --port 8002   # 正确性 + 视觉 + 速度门限，
 | `platforms/cuda.py` | bf16 门控 `has_device_capability(80)` → `(75)` |
 | `models/inkling/{nvidia,amd}/sconv_swa_attn.py` | `InklingConvState` 的 dtype 断言接受 fp16（该类被 `inkling2` 导入，属实际路径） |
 | `models/inkling2/nvidia/ops/moe_sm90.py` | 计算 dtype 取自模型配置；`_swiglu_kernel` 写回按输出 dtype；`INKLING_DEBUG_NAN` 探针 |
-| `models/inkling2/nvidia/ops/attention_sm90.py` | sm75 分块：`block_m ≤ 32`、`num_stages = 1`、`BLOCK_N = 64`（64 KiB 共享内存） |
+| `models/inkling2/nvidia/ops/attention_sm90.py` | sm75 分块（`block_m ≤ 32`、`num_stages = 1`、`BLOCK_N = 64`，64 KiB 共享内存）、**`num_warps` 4 → 8**、sweep 开关 `INKLING_SM75_{BLOCK_N,BLOCK_M,STAGES,WARPS}` |
+| `models/inkling2/nvidia/ops/cuda_attn_sm75.py` **+ `.cubin`** | **新增**：driver-API 封装，WMMA prefill 内核 + split-KV decode 内核 |
+| `models/inkling2/nvidia/attention.py` | **新增**：`INKLING_SM75_CUDA_ATTN=1` 时改走 CUDA 内核，否则仍用 Triton |
+| `models/inkling2/nvidia/ops/linear.py` | **新增**：K 组 GEMM 的 cuBLAS 张量核快路径，默认开启（`INKLING_SM75_CUBLAS_LKG=0` 回退） |
 | `models/inkling2/nvidia/model.py` | checkpoint 与参数 dtype 不一致时转换，而非报错 |
 | `models/inkling2/nvidia/ops/vision.py` | `_bf16()` 改用整数 RNE 位运算；SDPA varlen 回退；像素 dtype 断言改为转换 |
 | `models/inkling2/nvidia/vision.py` | 视觉塔改用 fp16 |
 | `models/inkling2/nvidia/{loop,moe}.py` | 调试开关 `INKLING_LAYER_DBG`、`INKLING_FORCE_TRITON_MOE`（见 FILE-NOTES） |
 | 其余 14 个文件 | `torch.bfloat16` / `tl.bfloat16` → `float16` 的机械替换 |
 
-路由、专家、注意力、AttnRes、短卷积无需数值改动。
+路由、专家、短卷积无需数值改动；注意力也不需要数值改动，只是换成了更好的内核。
 
-补丁文件内共有四个环境变量开关，默认全部不起作用：`INKLING_LAYER_DBG=1`（逐访问打印隐状态与
-卷积缓存统计）、`INKLING_DEBUG_NAN=1`（专家输出单次探针）、`INKLING_SM75_DEBUG=1`（打印注意
-力分块选择）。`INKLING_FORCE_TRITON_MOE=1` 在 sm75 上**不可用**（`moe_sm120.py` 需 sm_90+）。
+### 开关
 
+全部为环境变量，不设置即不起作用（除注明外）。
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `INKLING_SM75_CUDA_ATTN=1` | 关 | 用 CUDA/WMMA 注意力内核替换 Triton |
+| `INKLING_SM75_CUDA_ATTN_CUBIN` | 模块同目录的 cubin | 换用自行编译的内核（源码在 `patches/cuda/rel_attn_sm75.cu`） |
+| `INKLING_SM75_CUBLAS_LKG=0` | **开** | 关闭 cuBLAS K 组快路径，回到按序 fp32 分组的 Triton 实现 |
+| `INKLING_SM75_WARPS` / `_BLOCK_N` / `_BLOCK_M` / `_STAGES` | 8 / 64 / 32 / 1 | 注意力分块 sweep |
+| `INKLING_LAYER_DBG=1` | 关 | 逐访问打印隐状态与卷积缓存统计 |
+| `INKLING_DEBUG_NAN=1` | 关 | 专家输出单次探针 |
+| `INKLING_FORCE_TRITON_MOE=1` | 关 | 在 sm75 上**不可用**（`moe_sm120.py` 需 sm_90+） |
 
 ---
 
 ## 已排除项
 
-DSpark 投机解码、CUDA graph、专家 NaN（PR #62751；TP=2 下 `w2` 的 K=1152 已是 128 的倍数，
-不触发 padding）、`vocab_parallel_embedding`、`rms_norm` / `fused_add_rms_norm` / `silu_and_mul`、
-fp16 溢出（最大权重 2688）、lm_head 初始化、注意力（单 token 提示可证伪）、fp32 循环控制器、
-聊天模板、缺失 sm75 kernel（`CUDA_LAUNCH_BLOCKING=1` 无报错）、专家路由（id 与权重一致）、
-NVFP4 专家 GEMM（8.3e-4）、TP 切分（TP=1 同样出错）、自定义 all-reduce、卷积缓存混叠、
-`--language-model-only`、调度与批处理参数。
+以下每一项都在找到根因之前用专门实验排除过，记录在此以免后来者重复。
+
+| 假设 | 为什么不是 |
+|---|---|
+| DSpark 投机解码 | 全程关闭，`speculative_config=None` |
+| CUDA graph / 调度 | `--enforce-eager` 下输出逐字节相同；batch 与调度参数无关 |
+| 专家 NaN（[PR #62751](https://github.com/vllm-project/vllm/pull/62751)） | TP=2 下 `w2` 的 K=1152 已是 128 的倍数，不触发 padding |
+| fp16 溢出 | 最大权重 2688，远低于 65504 |
+| TP 切分 | TP=1 同样出错 |
+| 自定义 all-reduce | 加 `--disable-custom-all-reduce` 后现象不变 |
+| 缺 sm75 cubin | `CUDA_LAUNCH_BLOCKING=1` 无任何报错 |
+| 专家路由 | 路由 id 与权重均与参考一致 |
+| NVFP4 专家 GEMM | 与 Humming 自带参考实现比对，最大相对误差 8.3e-4 |
+| `vocab_parallel_embedding`、`rms_norm`、`fused_add_rms_norm`、`silu_and_mul` | 逐个与 torch 参考比对通过 |
+| 注意力 | 单 token 提示（偏置自我抵消）同样出错，故证伪 |
+| fp32 循环控制器 | 154 个 fp32 张量为有意设计（以 BF16 发布、加载时扩宽） |
+| 聊天模板 | 实际渲染结果格式正确 |
+| 卷积缓存混叠、`--language-model-only` | 开与关无差异 |
 
 fp16 本身不是问题：其尾数为 10 位，bf16 为 7 位。问题在于代码假设了 bf16 的位布局。
 
@@ -246,23 +336,24 @@ fp16 本身不是问题：其尾数为 10 位，bf16 为 7 位。问题在于代
 ## 仓库结构
 
 ```
-patches/vllm/...        被替换的 24 个文件，镜像 site-packages/vllm/
-patches/sm75.diff       同一批改动的统一 diff（-p1）
-patches/SHA256SUMS      实测环境的文件哈希
+patches/vllm/...        被替换的 27 个文件 + rel_attn_sm75.cubin，镜像 site-packages/vllm/
+patches/cuda/           rel_attn_sm75.cu —— 该 cubin 的源码，可逐字节重建
+patches/sm75.diff       同一批 .py 改动的统一 diff（-p1）
+patches/SHA256SUMS      实测环境的文件哈希（相对于 vllm 包目录）
 patches/apply.sh        拷入或打补丁，并自动校验
 scripts/setup_venv.sh   创建 venv
 scripts/serve.sh        启动配方
 scripts/bench.py        decode / prefill / 视觉 / 并发基准
 scripts/selfcheck.py    通过/失败判定：正确性、视觉、decode 下限
-docs/progress-log.md    原始调试记录（第 1–18 轮）
 FILE-NOTES.md           逐文件改动清单与「刻意不改」清单
 ```
 
-两条路径结果一致：
+两条路径结果一致；`VLLM_DIR` 必须是 vllm **包**目录：
 
 ```bash
-VLLM_DIR=<venv>/lib/python3.12/site-packages/vllm patches/apply.sh          # 整文件替换
-VLLM_DIR=<venv>/lib/python3.12/site-packages/vllm patches/apply.sh --diff   # 统一 diff
+VLLM_DIR=$(python -c 'import vllm, os; print(os.path.dirname(vllm.__file__))')
+VLLM_DIR="$VLLM_DIR" patches/apply.sh          # 整文件替换
+VLLM_DIR="$VLLM_DIR" patches/apply.sh --diff   # 统一 diff（cubin 另行复制）
 ```
 
 `sm75.diff` 以 upstream 提交 `5605981e2`（即版本号中的 `g` 后缀）为基线生成，且可往返：
@@ -270,12 +361,14 @@ VLLM_DIR=<venv>/lib/python3.12/site-packages/vllm patches/apply.sh --diff   # �
 
 ### 补丁集的来源与校验
 
-1. wheel 自带的 `RECORD` 记录了全部 10,619 个文件的 sha256。对实测树重新计算后，**恰好 24 个
-   文件不匹配**——补丁集就是这张表，不是靠读 diff 挑出来的。
+1. wheel 自带的 `RECORD` 记录了全部 10,619 个文件的 sha256。对实测树重新计算后即可列出全部改动
+   文件——补丁集就是这张表，不是靠读 diff 挑出来的。`ops/cuda_attn_sm75.py` 是唯一**新增**而非
+   修改的文件，因此不在 `RECORD` 里，靠遍历目录树发现。
 2. 原始基线由 upstream 提交 `5605981e2` 重建（该日期的 nightly 已从 `wheels.vllm.ai` 下架），
-   24 个文件在作为 diff 基线之前逐一与 `RECORD` 哈希比对通过。
-3. `patches/sm75.diff` 已用 `patch -p1` 打到该基线上，再与实测树逐文件 `cmp`：24 个全部一致，
-   共 740 行 diff。
+   每个被修改的文件在作为 diff 基线之前都逐一与 `RECORD` 哈希比对通过。
+3. `patches/sm75.diff` 已用 `patch -p1` 打到该基线上，再与实测树逐文件 `cmp`：27 个 `.py` 全部
+   一致，共 1,183 行 diff。同样也把 `apply.sh` 两种模式各跑了一遍端到端，最后都以 `SHA256SUMS`
+   校验通过收尾。
 4. `patches/SHA256SUMS` 固定实测树，`apply.sh` 可据此证明重装结果与测数字时是同一份代码。
 
 ---
@@ -312,13 +405,16 @@ VLLM_DIR=<venv>/lib/python3.12/site-packages/vllm patches/apply.sh --diff   # �
 2. `pip list` 不反映 vLLM 实际导入的包（`transformers` 被覆盖）。
 3. 干净机器上新建的 venv 需先安装上述包才能使用。
 
-自包含安装：
+`scripts/setup_venv.sh` 用同样的方式复现，写入的 `.pth` 名为 `_base_deps.pth`（参考主机当时叫
+`_hq_deps.pth`）。若要让 venv 自包含，先装好这些包，再删掉该 `.pth`：
 
 ```bash
 pip install torch==2.14.0 triton==3.8.0 humming-kernels==0.1.19 tokenizers==0.23.3 \
             flashinfer-python==0.7.2.post1 xgrammar==0.2.8 numpy==2.3.5 safetensors==0.8.0
-rm "$VENV/lib/python3.12/site-packages/_hq_deps.pth"
+rm "$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/_base_deps.pth"
 ```
+
+或者一开始就用 `ISOLATED=1 scripts/setup_venv.sh`，它根本不创建该 `.pth`。
 
 本次测量未在隔离 venv 下进行，该路径未经实测。
 
@@ -337,8 +433,8 @@ rm "$VENV/lib/python3.12/site-packages/_hq_deps.pth"
 | vllm | 0.33.0 | 3231 个 `.py` 中 66 个被修改 | 否，被遮蔽 |
 | tokenspeed-triton | 3.9.10.post20261028 | 干净，138 文件 | 否，独立模块名 |
 
-1. 基础环境含社区补丁版 vLLM 0.33.0（HyperQwen 补丁集，66 个文件，集中于
-   `entrypoints/openai/`、`config/speculative.py`、`_custom_ops.py`），面向 `Qwen3.8-27B-FP8`。
+1. 基础环境另有一份社区补丁版 vLLM 0.33.0（3231 个 `.py` 中 66 个被改，集中于
+   `entrypoints/openai/`、`config/speculative.py`、`_custom_ops.py`），服务于另一个生产模型。
    本移植不使用它：`inkling2` 的 vLLM dev12 在 `sys.path` 中优先，`vllm.__version__` 报告
    `0.35.0rc1.dev12`。删除本地 vllm 会回退至 0.33.0，本文数字随之失效。
 2. `tokenspeed-triton` 为 TokenSpeed 的 vendor Triton 发行版
@@ -412,7 +508,7 @@ Thinking Machines（模型）。vLLM 项目。snailbrainx 的 sm_80 移植。
 
 **Apache-2.0** —— 见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
-这是本仓库在法律上可用的**最宽松**协议，而非可选项：其中 24 个文件是 vLLM（Apache-2.0）的修改
+这是本仓库在法律上可用的**最宽松**协议，而非可选项：其中 26 个文件是 vLLM（Apache-2.0）的修改
 副本，Apache-2.0 第 4 条要求再分发衍生作品时保留该协议与声明。模型权重
 （[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)）同样
 是 Apache-2.0，本仓库不包含权重。

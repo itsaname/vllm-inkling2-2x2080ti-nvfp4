@@ -1,20 +1,28 @@
 # Per-file changes
 
-`patches/vllm/` mirrors `site-packages/vllm/` and holds the **complete** tested set: 24 files.
-Baseline is vLLM `0.35.0rc1.dev12+g5605981e2`; anything else will apply with fuzz or fail.
+`patches/vllm/` mirrors `site-packages/vllm/` and holds the **complete** tested set: 27 Python files
+plus one binary asset (`rel_attn_sm75.cubin`). Baseline is vLLM `0.35.0rc1.dev12+g5605981e2`;
+anything else will apply with fuzz or fail.
 
 ```bash
-VLLM_DIR=<venv>/lib/python3.12/site-packages/vllm patches/apply.sh
+VLLM_DIR=$(python -c 'import vllm, os; print(os.path.dirname(vllm.__file__))')
+VLLM_DIR="$VLLM_DIR" patches/apply.sh
 ```
 
 `apply.sh` verifies the result against `patches/SHA256SUMS`. `patches/sm75.diff` carries the same
-changes as one diff (`-p1`); pristine + diff round-trips to the same tree.
+`.py` changes as one diff (`-p1`); pristine + diff round-trips to the same tree. A diff cannot carry
+the `.cubin`, so `--diff` mode copies it separately.
 
 Note that `SHA256SUMS` paths are relative to the **vllm package directory** (that is what `apply.sh`
 cds into), not to the repository root.
 
-Nothing outside these 24 files is touched. No recompilation is needed — the wheel ships sm_75
-cubins for `_C` and `_moe_C`, and `csrc/` is untouched.
+Nothing outside these files is touched. No vLLM recompilation is needed — the wheel ships sm_75
+cubins for `_C` and `_moe_C`, `csrc/` is untouched, and the attention cubin is prebuilt. Rebuilding
+*that* cubin needs only `nvcc` and the source in `patches/cuda/`.
+
+Three of the files are new rather than modified: `ops/cuda_attn_sm75.py`, `attention.py` (which had
+no sm75 changes before the CUDA kernel) and `ops/linear.py`.
+
 
 ---
 
@@ -72,6 +80,89 @@ Turing has 64 KiB of shared memory instead of 228 KiB. For `capability.major < 8
 `block_m = min(block_m, 32)`, `num_stages = 1`, and `BLOCK_N = 64`.
 Without this the kernel asks for 73,728 B and fails to launch.
 
+Then a pure tuning change: **`num_warps` 4 → 8 on sm75**. This was the single biggest Triton lever
+found — prefill +49% at 4K, +75% at 16K, +88% at 28K, +123% at 118K, with identical outputs (needle
+4K/8K, vision, zh/en/code). The sweep also has env overrides (`INKLING_SM75_BLOCK_N`,
+`_BLOCK_M`, `_STAGES`, `_WARPS`) that default to the tuned values; the file also records that
+`BLOCK_N=128` is impossible on Turing (81,920 B > 65,536 B) and that a wider `BLOCK_M` is slower.
+
+---
+
+## The sm75 tensor-core kernels (2026-12-03)
+
+On sm_75, Triton 3.8 emits no `mma.sync` at all — every matmul it generates is `fma.rn.f32`. Profiling
+put 44.9% of prefill GPU time in the relative-bias attention kernel and 17.3% in the K-group GEMM,
+both on CUDA cores. `nvcc` + `nvcuda::wmma` does emit tensor-core instructions, so those two hot spots
+were moved to CUDA.
+
+### `models/inkling2/nvidia/ops/cuda_attn_sm75.py` + `rel_attn_sm75.cubin` (new)
+
+A `ctypes` binding that loads the cubin through the CUDA **driver** API and launches it in the
+process's current context. That detail is the whole point: a statically linked `cudart` got its own
+context, so torch's stream handle was reported as `invalid device context`. Going through
+`cuCtxGetCurrent` + `cuLaunchKernel` keeps the stream, which is also what makes the kernel capturable
+by CUDA graphs.
+
+Two entry points, both returning a bool so the caller can fall back:
+
+- `rel_attention_out_lse(...)` — prefill. WMMA tiles over a paged fp16/fp8 KV cache, sheared relative
+  logits, writes `out` and `lse`. Requires `max_query_len >= 64` (it has no split-K, so decode stays
+  on Triton).
+- `rel_attention_decode(...)` — decode. Split-KV kernel plus a combine kernel, writes the gated
+  output (`out = (acc/l) * sigmoid(gate) * sigmoid(lse - sink)`) directly in fp16/bf16.
+
+The cubin resolves **relative to the module** (`os.path.dirname(os.path.abspath(__file__))`), with
+`INKLING_SM75_CUDA_ATTN_CUBIN` as an override. Nothing is hardcoded.
+
+Rebuild (source is `patches/cuda/rel_attn_sm75.cu`):
+
+```bash
+nvcc -arch=sm_75 -O3 -cubin rel_attn_sm75.cu -o rel_attn_sm75.cubin
+```
+
+Verified to reproduce the shipped binary **byte for byte** with CUDA 12.9.
+
+### `models/inkling2/nvidia/attention.py` (new — the dispatch)
+
+Two env-gated branches, both inert unless `INKLING_SM75_CUDA_ATTN=1`:
+
+- decode: try `rel_attention_decode`, and if it returns False (wrong dtype, no cubin, no context)
+  fall through to the Triton `rel_decode_attention`;
+- prefill: try `rel_attention_out_lse`, else fall through to `rel_attention`.
+
+The decode branch wraps the call in `try/except` so a binding failure degrades to Triton rather than
+killing the request; the prefill branch lets exceptions surface. Both return early only when the CUDA
+kernel actually ran.
+
+### `models/inkling2/nvidia/ops/linear.py` (new)
+
+`k_group_partials` was written for numerical determinism (each 1024-wide K group accumulated in fp32,
+partials summed in order), not speed — and it is the hot path for the MoE router, which calls it
+directly. On sm75 it now takes a cuBLAS path (`torch.nn.functional.linear`, i.e. tensor cores) and is
+**on by default**: prefill +27% at 4K, +20% at 8K, +14% at 28K, decode +17%. `INKLING_SM75_CUBLAS_LKG=0`
+reverts to the ordered Triton version if you need bit-identical accumulation order.
+
+`linear_k_groups` gets the same fast path, guarded the same way.
+
+Note the asymmetry that cost a round: patching only `linear_k_groups` changed nothing at 8K/28K,
+because the router bypasses it and calls `k_group_partials` directly.
+
+---
+
+## `patches/cuda/rel_attn_sm75.cu`
+
+The kernel source: `rel_attn_kernel` (prefill), `rel_attn_decode_kernel` and
+`rel_attn_combine_kernel` (decode). Not installed into the vLLM tree — it is what you rebuild the
+cubin from. The algorithm follows omlx's CUDA attention for this model (4 warps × 16 rows, 64-key
+tiles, sink seeded into the softmax, log2-domain online softmax, relative bias added by key distance),
+re-expressed with `nvcuda::wmma` for sm_75.
+
+Four bugs were found by the numeric harness while writing it, all worth knowing if you edit it:
+`store_matrix_sync` must not sit inside a `lane < 16` branch (warp-collective op under divergence
+hangs the warp); partial `m`/`l` must use their own strides; the fused path must not reuse column
+`d0`'s gate for `d0+1`; and the kernel's V is the same tensor as K, so a reference that scales V
+shows a spurious factor-of-two error.
+
 ### `models/inkling2/nvidia/ops/vision.py`
 
 - `_bf16()` reimplemented with integer round-to-nearest-even bit ops
@@ -95,6 +186,10 @@ All inert unless the variable is set.
 
 | Switch | File | Effect |
 |---|---|---|
+| `INKLING_SM75_CUDA_ATTN=1` | `nvidia/attention.py` | use the CUDA/WMMA attention kernels; Triton is the default |
+| `INKLING_SM75_CUDA_ATTN_CUBIN` | `ops/cuda_attn_sm75.py` | path to a self-built kernel binary |
+| `INKLING_SM75_CUBLAS_LKG=0` | `ops/linear.py` | **on by default**; set to 0 for the ordered Triton fp32 K-groups |
+| `INKLING_SM75_{BLOCK_N,BLOCK_M,STAGES,WARPS}` | `ops/attention_sm90.py` | attention tile sweep (defaults 64 / 32 / 1 / 8) |
 | `INKLING_LAYER_DBG=1` | `nvidia/loop.py` | prints per-visit hidden-state and conv-cache statistics; this is the probe that proved the residual stream evolves normally |
 | `INKLING_DEBUG_NAN=1` | `ops/moe_sm90.py` | one-shot NaN/inf/absmax per expert tensor |
 | `INKLING_SM75_DEBUG=1` | `ops/attention_sm90.py` | prints the chosen tile shape |
@@ -130,6 +225,10 @@ falls back before reaching them.
   gates were opened.
 - `models/inkling2/amd/` does not exist in this build (it exists only for the v1 `inkling` package),
   so the ROCm-reuse route from PR #55078 is not available here.
+- `v1/engine/utils.py` — the machine this was ported on also ran a patched vLLM 0.33.0 under
+  xinference, which passes a non-class executor and needed a one-line tolerance guard there. That is
+  a quirk of that serving wrapper, not of the sm75 port, so it is **not** shipped; the tree here
+  differs from the host's by exactly that file.
 
 ---
 
@@ -146,11 +245,17 @@ pytest tests/models/inkling/test_qkvr_prep.py            # 14 passed
 pytest tests/models/inkling/test_sconv_metadata.py       #  9 passed
 pytest tests/models/inkling/rocm/test_rel_attention.py   #  7 passed, 1 smem-oom
 
+# the sm75 CUDA attention kernels, against a torch reference
+#   prefill (2047 tok, window 1024, fp8 paged KV): max|out-ref| 7.8e-4, ref scale 8.95,
+#           0 of 3,144,192 elements > 1e-3, lse max diff 5e-6
+#   decode  (splits 1/4/8 × window 0/1024):        max 6e-5, bf16 rounding level
+#   rebuild of the cubin from patches/cuda/*.cu:   byte-identical
+
 # end to end, against a live server
 python scripts/selfcheck.py --port 8002
 ```
 
-`docs/progress-log.md` records the individual probes (rounds 1–18); the probe scripts themselves are
-not shipped — they were throwaway `/home/ai/*.py` files. The single most valuable thing to add if you
-re-port: a `_situ` unit test against a torch reference on **fp16** input. It would have caught the
-root cause in minutes.
+The probe scripts used along the way are not shipped — they were throwaway files on the machine the
+port was done on, and the numbers they produced are recorded above rather than the scripts. The
+single most valuable thing to add if you re-port: a `_situ` unit test against a torch reference on
+**fp16** input. It would have caught the root cause in minutes.

@@ -7,14 +7,36 @@ the official **quantized** checkpoint — with **vLLM** on two **RTX 2080 Ti 22 
 Upstream vLLM supports this model on Hopper and newer only. This repository is the sm_75 port:
 patches, launch recipe, measurements, and the defect that had to be fixed for correct output.
 
-| | |
-|---|---|
-| Model | Inkling 2 Mini, `quant_method: modelopt`, `quant_algo: NVFP4` |
-| Runs on | 2× RTX 2080 Ti 22 GB, 150 W cap, TP=2, 8,192 context |
-| Output | 66.4 tok/s decode, ~1.7k tok/s prefill (see [Results](#results)) |
-| Patch size | 24 files, 740 diff lines, no rebuild (wheel ships sm_75 cubins) |
+## Performance
 
-### What precision actually runs
+Test setup: 2× RTX 2080 Ti 22 GB (sm_75), TP=2, `--dtype half`, **150 W per card**, fp8 KV cache,
+CUDA graphs on. Both columns are the same model and settings; only the kernel generation differs.
+
+| | Previous kernel (Triton) | This version (CUDA/WMMA + cuBLAS, warps=8) | Gain |
+|---|---|---|---|
+| **Prefill @ 4K** | 1,296 tok/s | **3,282 tok/s** | **2.5×** |
+| **Prefill @ 8K** | 1,138 tok/s | **3,154 tok/s** | **2.8×** |
+| **Prefill @ 28K** | 668 tok/s | **2,425 tok/s** | **3.6×** |
+| **Prefill @ 118K** | 233 tok/s | **519 tok/s** | **2.2×** (warps only — the CUDA kernel was not measured this far) |
+| **Decode** (single stream) | 67.0 tok/s | **78.4 tok/s** | **+17%** |
+| **Concurrency** | — | 141 tok/s aggregate at 4 parallel requests | — |
+
+The 262K-token context window is usable with this kernel (needle verified at 50% and 95% depth).
+
+How it got there, in the order the wins were found (each an isolated A/B against the previous step):
+
+| Step | Change | prefill @ 4K | prefill @ 28K | prefill @ 118K |
+|---|---|---|---|---|
+| 0 | previous kernel (Triton, warps=4) | 1,296 | 668 | 233 |
+| 1 | `num_warps` 4 → 8 on sm75 | 1,932 (+49%) | 1,253 (+88%) | 519 (**+123%**) |
+| 2 | cuBLAS tensor cores for the K-group GEMM | 2,447 (+27%) | 1,428 (+14%) | — |
+| 3 | hand-written CUDA/WMMA attention kernel | 3,282 (+33%) | 2,425 (+69%) | not measured |
+
+`num_warps` 8 and the cuBLAS path are **on by default**; the CUDA attention kernel is opt-in
+(`INKLING_SM75_CUDA_ATTN=1`). Steps 2 and 3 were measured with step 1 already applied, so the
+percentages are against the previous row, not against step 0.
+
+## What precision actually runs
 
 | Component | Precision |
 |---|---|
@@ -28,6 +50,11 @@ So "FP4/FP8 quantized experts, FP16 compute": the 4-bit half is why the expert G
 through Humming's NVFP4 kernels rather than a dequantise-to-bf16 path.
 
 > 中文版：**[README.zh-CN.md](README.zh-CN.md)**
+
+**Contents** — [Performance](#performance) ·
+[Root cause](#root-cause) · [Install](#install) · [Results](#results) · [Changes](#changes) ·
+[Ruled out](#ruled-out) · [Layout](#layout) · [Dependencies](#dependencies-and-constraints) ·
+[Community references](#community-references) · [License](#license)
 
 ---
 
@@ -84,31 +111,41 @@ The port targets vLLM `0.35.0rc1.dev12+g5605981e2` exactly (see *Platform constr
 version is pinned).
 
 ```bash
-# 1. vLLM, into a Python 3.12 env that already has torch / triton / humming-kernels
+# 1. vLLM, into a Python >= 3.10 env that already has torch / triton / humming-kernels
 pip install --no-deps --pre --index-url https://wheels.vllm.ai/nightly \
     "vllm==0.35.0rc1.dev12+g5605981e2"
 
-# 2. the port: 24 complete replacement files
+# 2. the port: 27 replacement files + the CUDA kernel binary
 VLLM_DIR=$(python -c 'import vllm, os; print(os.path.dirname(vllm.__file__))')
 VLLM_DIR="$VLLM_DIR" patches/apply.sh          # or: patches/apply.sh --diff (uses sm75.diff)
 ```
 
 `apply.sh` ends with a check against `patches/SHA256SUMS`, which pins the exact bytes every number
-below was measured on. **Exactly 24 files differ from the pristine wheel**, all of them under
-`models/inkling*/` plus the single gate in `platforms/cuda.py`. Nothing else is patched, and no
-source build is needed — the wheel ships `sm_75` cubins.
+below was measured on. **28 files differ from the pristine wheel** — 27 under `models/inkling*/` and
+the single gate in `platforms/cuda.py` — plus one binary asset, `rel_attn_sm75.cubin`, that lives
+next to the module that loads it. Nothing else is patched, and no vLLM rebuild is needed: the wheel
+ships `sm_75` cubins for `_C` / `_moe_C`, and the attention cubin is prebuilt.
+
+The `.cubin` is a build artifact, but a reproducible one: recompiling the shipped source with
+`nvcc -arch=sm_75 -O3 -cubin` produces it **byte for byte** (verified). Both the source and the
+binary are in the repo, so you can audit one and run the other. `--diff` mode patches the `.py`
+side and copies the binary separately, since a diff cannot carry it.
 
 No venv yet? `scripts/setup_venv.sh` builds one and is host-agnostic: it probes for the first
 Python ≥ 3.10 that can `import torch` (override with `BASE_PY=...`), creates `<repo>/.venv`
 (override with `VENV=...`), and supports `ISOLATED=1` (self-contained install) and `DRY_RUN=1`
 (print the plan only).
 
-If `pip` resolves a different vLLM build the patch applies with fuzz or fails outright: `0.34.0`
-has no `inkling2` package, and `dev17` hard-codes bf16 further (inline `cvt.rn.bf16.f32` PTX).
+If `pip` resolves a different vLLM build, the patch applies with fuzz or fails outright — see
+[Platform constraints](#platform-constraints) for why the version is pinned.
 
 ---
 
 ## Results
+
+The order is deliberate: correctness first, then **the base port as it stood when the root cause was
+fixed** (66.4 tok/s decode, ~1.3–1.7k tok/s prefill), then the 2026-12-03 kernel work that took it to
+the headline numbers at the top of this page.
 
 ### Correctness
 
@@ -129,12 +166,11 @@ Vision (112×112 solid PNG):
 
 | | |
 |---|---|
-| GPU | 2× 2080 Ti, 22 GB each, sm_75, 150 W power cap |
+| GPU | 2× 2080 Ti, 22 GB each, sm_75, **150 W power cap** |
 | Serving | `--tensor-parallel-size 2 --dtype half --max-model-len 8192 --gpu-memory-utilization 0.90` |
 | Software | vLLM `0.35.0rc1.dev12+g5605981e2`, torch 2.14.0+cu130, triton 3.8.0, humming-kernels 0.1.19 |
 | Decode | 128 completion tokens, `temperature=0`, `ignore_eos=true`, one warm-up discarded |
 | Prefill | `max_tokens=1`, same-length warm-up discarded, timed run uses a different random prompt |
-| Baseline | production `qwen3.8` TP=2 on the same host |
 
 Each timed request uses a unique random prompt, so prefix caching does not enter the prefill figures.
 
@@ -147,15 +183,17 @@ Each timed request uses a unique random prompt, so prefix caching does not enter
 | 3 | 128 | 1.92 s | 66.6 |
 | | | mean | **66.4** |
 
-Baseline 49–56 tok/s; approximately +20 %.
+This is the Triton-kernel figure the 2026-12-03 work starts from; the current kernel does 78.4 tok/s.
 
 ### Prefill
 
-| Prompt tokens | Wall time | tok/s | Baseline (context) |
-|---:|---:|---:|---|
-| 1,506 | 0.865 s | 1,740 | 1,130 @4k |
-| 3,042 | 2.049 s | 1,485 | 1,073 @12k |
-| 5,787 | 4.489 s | 1,289 | 1,050 @24k |
+| Prompt tokens | Wall time | tok/s |
+|---:|---:|---:|
+| 1,506 | 0.865 s | 1,740 |
+| 3,042 | 2.049 s | 1,485 |
+| 5,787 | 4.489 s | 1,289 |
+
+Same caveat: these are Triton-kernel numbers. The current kernel does 3,282 tok/s at 4K.
 
 ### Decode at long context
 
@@ -163,7 +201,7 @@ Baseline 49–56 tok/s; approximately +20 %.
 |---:|---:|---:|---:|
 | 5,674 | 128 | 2.21 s | 58.0 |
 
-13 % below the short-context figure (66.4 tok/s), still above the 49–56 tok/s baseline.
+13 % below the short-context Triton figure (66.4 tok/s).
 
 ### Concurrency
 
@@ -177,6 +215,45 @@ Baseline 49–56 tok/s; approximately +20 %.
 The KV cache holds 12,828 tokens, so concurrency at 8,192-token context is limited to 1.57×.
 DSpark speculative decoding is untested (disabled throughout).
 
+### sm75 optimizations (2026-12-03) — the headline numbers
+
+The tables above are the base port. Four further wins were found and are part of this patch set;
+each is an isolated A/B against the previous step, same host, **same 150 W cap**, fp8 KV, CUDA graphs
+on. Cumulative order is the one in the headline table at the top.
+
+| Change | What it does | Measured (prefill tok/s unless noted) |
+|---|---|---|
+| `num_warps` 4 → 8 on sm75 | Triton tile shape; now the sm75 default | 4K 1,296 → 1,932 (**+49%**), 16K 882 → 1,541 (+75%), 28K 668 → 1,253 (+88%), 118K 233 → 519 (**+123%**) |
+| cuBLAS for the K-group GEMM | `_k_group_kernel` was 17.3% of prefill GPU time on CUDA cores; cuBLAS uses tensor cores. `INKLING_SM75_CUBLAS_LKG=0` reverts | 4K 1,932 → 2,447 (+27%), 8K 1,847 → 2,222 (+20%), 28K 1,253 → 1,428 (+14%), decode 67.0 → 78.4 (**+17%**) |
+| CUDA/WMMA attention kernel | Replaces the Triton prefill attention (44.9% of prefill, FFMA-only). Opt-in via `INKLING_SM75_CUDA_ATTN=1` | 2K 2,318 → 2,842 (+23%), 4K 2,472 → 3,282 (+33%), 8K 2,217 → 3,154 (+42%), 28K 1,435 → 2,425 (**+69%**); decode 78.1 → 79.2 (neutral) |
+
+Numerical checks for the CUDA kernel on a real batch (2047 tokens, window 1024, fp8 paged KV):
+`max|out - ref| = 7.8e-4` against a reference of magnitude 8.95, 0 of 3,144,192 elements above 1e-3,
+`lse` max difference 5e-6. Decode kernels (split-KV + combine) matched a torch reference to bf16
+rounding (max 6e-5).
+
+**Why a CUDA kernel at all:** on sm_75, Triton 3.8 emits no `mma.sync` — the attention and the
+K-group GEMM were running entirely on CUDA cores. `nvcc` + `nvcuda::wmma` does emit tensor-core
+instructions; that kernel is `patches/cuda/rel_attn_sm75.cu` → `patches/vllm/.../rel_attn_sm75.cubin`.
+It is launched through the CUDA **driver** API so it shares torch's context and stream, which is what
+lets it be captured by CUDA graphs (a statically linked cudart gave `invalid device context`).
+
+The three switches interact: the CUDA attention numbers above were measured with warps=8 and the
+cuBLAS path already on. Cumulative gains are not the product of the columns — measure your own
+configuration.
+
+### Context and KV (2026-12-03)
+
+- **262K context works**: `--max-model-len 262144` gives a 267,629-token KV pool. Measured TTFT:
+  200K → 250 s (800 tok/s), 240K → 346 s (693), 260K → 401 s (648). Hard ceiling is the pool, not the
+  model: `config.json` has no `max_position_embeddings` and no `rope_scaling`.
+- **Decode stays ~77 tok/s past 200K**, because 20 of 24 layers only read keys inside their window.
+- **Sliding-window KV is already on**: vLLM reports capacity as if every layer were full attention,
+  but only 4 of 24 layers are. With unique prefixes, 8 concurrent 26K requests held 209,600 live
+  tokens against a reported 56,186 — **3.7× the advertised capacity**, no preemption.
+  (Measuring concurrency with a shared prefix gives nonsense: radix-cache hits, not KV capacity.)
+- `block_size` 128 fails to start; 256 runs but is ~10% slower than 64. Keep 64.
+
 ### Reproduce
 
 ```bash
@@ -185,31 +262,30 @@ python scripts/bench.py --port 8002
 python scripts/selfcheck.py --port 8002   # correctness + vision + speed gate, exits non-zero on failure
 ```
 
-Every knob is an environment variable with a portable default (`VENV` falls back to `<repo>/.venv`
-then `vllm` on `PATH`; `GPU` unset means "all visible cards"). On the reference host these were
-`VENV=/home/ai/inkling2 MODEL=/home/ai/models/Inkling-2-Mini GPU=6,9`.
+On the reference host the first line was
+`VENV=/home/ai/inkling2 MODEL=/home/ai/models/Inkling-2-Mini GPU=6,9 ./scripts/serve.sh`.
 
 ### Portability
 
-Nothing in `patches/` or `scripts/` hardcodes a host path, a user name, a virtualenv layout or a
-Python minor version:
+Every entry point is parameterised; nothing in `patches/` or `scripts/` hardcodes a host path, a
+user name, a virtualenv layout or a Python minor version.
 
-- `patches/apply.sh` takes `VLLM_DIR` and resolves it from `python -c 'import vllm, ...'`;
-  `patches/SHA256SUMS` uses paths relative to the package directory.
-- `scripts/setup_venv.sh` auto-detects a Python 3.12 that can `import torch` (`python3.12` →
-  `python3` → `python`), creates `<repo>/.venv` unless told otherwise, resolves site-packages via
-  `sysconfig` instead of assuming `lib/python3.12/`, and supports `ISOLATED=1` / `DRY_RUN=1`.
-- `scripts/serve.sh` decides the launcher from `VENV` → `<repo>/.venv` → `PATH`, and only exports
-  `CUDA_VISIBLE_DEVICES` when `GPU` is set.
-- The `2× 2080 Ti`, `/home/ai/...` and `--dtype half` specifics quoted under *Dependencies and
-  constraints* describe the **measured** environment, not a requirement of the patch itself.
+| Script | Contract |
+|---|---|
+| `patches/apply.sh` | target taken from `VLLM_DIR`; `SHA256SUMS` paths are relative to the package dir |
+| `scripts/setup_venv.sh` | `BASE_PY` auto-probed (Python ≥ 3.10 that can `import torch`, override with `BASE_PY=`); `VENV` defaults to `<repo>/.venv`; site-packages from `sysconfig`, not `lib/python3.X/`; `ISOLATED=1`, `DRY_RUN=1` |
+| `scripts/serve.sh` | launcher from `VENV` → `<repo>/.venv` → `PATH`; `CUDA_VISIBLE_DEVICES` only set when `GPU` is given |
+
+The `2× 2080 Ti`, `/home/ai/...` and `--dtype half` values quoted under *Dependencies and
+constraints* describe the **measured** environment, not a requirement of the patch itself.
+Linux/macOS only; the venv layout, Triton and the CUDA runtime here are untested on Windows.
 
 ---
 
 ## Changes
 
-24 files, all under `models/inkling*/` plus `platforms/cuda.py`. Per-file detail and the reasoning
-for each is in [FILE-NOTES.md](FILE-NOTES.md); the mechanical ones are marked there.
+**27 Python files + 1 cubin**, all under `models/inkling*/` plus `platforms/cuda.py`. Per-file detail
+and the reasoning for each is in [FILE-NOTES.md](FILE-NOTES.md); the mechanical ones are marked there.
 
 | Location | Change |
 |---|---|
@@ -218,31 +294,57 @@ for each is in [FILE-NOTES.md](FILE-NOTES.md); the mechanical ones are marked th
 | `platforms/cuda.py` | bf16 device gate `has_device_capability(80)` → `(75)` |
 | `models/inkling/{nvidia,amd}/sconv_swa_attn.py` | `InklingConvState` dtype assert admits fp16 (this class is imported by `inkling2`, so it is on the live path) |
 | `models/inkling2/nvidia/ops/moe_sm90.py` | compute dtype read from the model config; `_swiglu_kernel` store is dtype-driven; `INKLING_DEBUG_NAN` probe |
-| `models/inkling2/nvidia/ops/attention_sm90.py` | sm75 tiles: `block_m ≤ 32`, `num_stages = 1`, `BLOCK_N = 64` (64 KiB smem) |
+| `models/inkling2/nvidia/ops/attention_sm90.py` | sm75 tiles (`block_m ≤ 32`, `num_stages = 1`, `BLOCK_N = 64`, 64 KiB smem), **`num_warps` 4 → 8**, sweep hooks `INKLING_SM75_{BLOCK_N,BLOCK_M,STAGES,WARPS}` |
+| `models/inkling2/nvidia/ops/cuda_attn_sm75.py` **+ `.cubin`** | **new**: driver-API wrapper for the WMMA prefill kernel and the split-KV decode kernels |
+| `models/inkling2/nvidia/attention.py` | **new**: dispatch to the CUDA kernels when `INKLING_SM75_CUDA_ATTN=1`, else Triton |
+| `models/inkling2/nvidia/ops/linear.py` | **new**: cuBLAS tensor-core fast path for the K-group GEMM, on by default (`INKLING_SM75_CUBLAS_LKG=0` reverts) |
 | `models/inkling2/nvidia/model.py` | checkpoint tensors are cast to the parameter dtype instead of raising |
 | `models/inkling2/nvidia/ops/vision.py` | `_bf16()` via integer RNE bit ops; SDPA varlen fallback; pixel dtype assert relaxed to a cast |
 | `models/inkling2/nvidia/vision.py` | fp16 vision tower |
 | `models/inkling2/nvidia/{loop,moe}.py` | debug switches `INKLING_LAYER_DBG`, `INKLING_FORCE_TRITON_MOE` (documented in FILE-NOTES) |
 | 14 further files | mechanical `torch.bfloat16` / `tl.bfloat16` → `float16` |
 
-Routing, experts, attention, AttnRes, and short conv required no numerical change.
+Routing, experts, and short conv required no numerical change; attention needed no numerical change
+either, only better kernels.
 
-Three environment variables exist in the patched files — `INKLING_LAYER_DBG=1` (per-visit hidden
-state / conv-cache stats), `INKLING_DEBUG_NAN=1` (one-shot expert output probe),
-`INKLING_SM75_DEBUG=1` (attention tile choice). They are inert unless set.
-`INKLING_FORCE_TRITON_MOE=1` does **not** work on sm75 (`moe_sm120.py` needs sm_90+).
+### Switches
+
+All are environment variables and inert unless set, except where noted.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `INKLING_SM75_CUDA_ATTN=1` | off | use the CUDA/WMMA attention kernels instead of Triton |
+| `INKLING_SM75_CUDA_ATTN_CUBIN` | cubin next to the module | override the kernel binary (rebuild from `patches/cuda/rel_attn_sm75.cu`) |
+| `INKLING_SM75_CUBLAS_LKG=0` | **on** | disable the cuBLAS K-group fast path, back to ordered Triton fp32 groups |
+| `INKLING_SM75_WARPS` / `_BLOCK_N` / `_BLOCK_M` / `_STAGES` | 8 / 64 / 32 / 1 | attention tile sweep |
+| `INKLING_LAYER_DBG=1` | off | per-visit hidden-state and conv-cache stats |
+| `INKLING_DEBUG_NAN=1` | off | one-shot expert output probe |
+| `INKLING_FORCE_TRITON_MOE=1` | off | **does not work on sm75** (`moe_sm120.py` needs sm_90+) |
+
 
 ---
 
 ## Ruled out
 
-DSpark speculative decoding; CUDA graphs; expert NaN (PR #62751 — under TP=2, `w2` has K=1152,
-already a multiple of 128, so no padding occurs); `vocab_parallel_embedding`; `rms_norm`,
-`fused_add_rms_norm`, `silu_and_mul`; fp16 overflow (max weight 2688); lm_head initialisation;
-attention (disproved by single-token prompts); fp32 loop controllers; chat template; missing sm75
-cubins (`CUDA_LAUNCH_BLOCKING=1` clean); expert routing (ids and weights exact); the NVFP4 expert
-GEMM (8.3e-4); TP sharding (TP=1 fails identically); custom all-reduce; conv-cache aliasing;
-`--language-model-only`; batch and scheduler settings.
+Each of these was eliminated by a targeted experiment before the root cause was found — recorded so
+that the next person does not repeat them.
+
+| Hypothesis | Why it is not the cause |
+|---|---|
+| DSpark speculative decoding | disabled throughout; `speculative_config=None` |
+| CUDA graphs / scheduling | output byte-identical with `--enforce-eager`, across batch and scheduler settings |
+| Expert NaN ([PR #62751](https://github.com/vllm-project/vllm/pull/62751)) | under TP=2 `w2` has K=1152, already a multiple of 128, so no padding occurs |
+| fp16 overflow | max weight 2688, far below 65504 |
+| TP sharding | TP=1 fails identically |
+| Custom all-reduce | same failure with `--disable-custom-all-reduce` |
+| Missing sm75 cubins | `CUDA_LAUNCH_BLOCKING=1` runs clean |
+| Expert routing | routing ids and weights both exact |
+| NVFP4 expert GEMM | 8.3e-4 worst relative error vs Humming's own reference |
+| `vocab_parallel_embedding`, `rms_norm`, `fused_add_rms_norm`, `silu_and_mul` | each verified against a torch reference |
+| Attention | disproved by single-token prompts, where the bias cancels |
+| fp32 loop controllers | the 154 fp32 tensors are intentional (published BF16, widened at load) |
+| Chat template | rendered output is well-formed |
+| Conv-cache aliasing, `--language-model-only` | no change either way |
 
 fp16 is not the problem: it has 10 mantissa bits against bf16's 7. The problem was code assuming
 bf16 layout while the model ran in fp16.
@@ -252,23 +354,24 @@ bf16 layout while the model ran in fp16.
 ## Layout
 
 ```
-patches/vllm/...        the 24 replaced files, mirroring site-packages/vllm/
-patches/sm75.diff       the same changes as one unified diff (-p1)
-patches/SHA256SUMS      hashes of the exact files measured below
+patches/vllm/...        the 27 replaced files + rel_attn_sm75.cubin, mirroring site-packages/vllm/
+patches/cuda/           rel_attn_sm75.cu — source of that cubin, rebuilds byte-identically
+patches/sm75.diff       the same .py changes as one unified diff (-p1)
+patches/SHA256SUMS      hashes of the exact files the numbers above were measured on
 patches/apply.sh        copy or patch them in, then verify
 scripts/setup_venv.sh   build the venv
 scripts/serve.sh        launch recipe
 scripts/bench.py        decode / prefill / vision / concurrency benchmark
 scripts/selfcheck.py    pass/fail gate: correctness, vision, decode floor
-docs/progress-log.md    the raw debugging record (rounds 1–18)
 FILE-NOTES.md           per-file change list and what was deliberately left alone
 ```
 
-Both routes produce the same tree:
+Both routes produce the same tree; `VLLM_DIR` must be the vllm **package** directory:
 
 ```bash
-VLLM_DIR=<venv>/lib/python3.12/site-packages/vllm patches/apply.sh          # whole files
-VLLM_DIR=<venv>/lib/python3.12/site-packages/vllm patches/apply.sh --diff   # unified diff
+VLLM_DIR=$(python -c 'import vllm, os; print(os.path.dirname(vllm.__file__))')
+VLLM_DIR="$VLLM_DIR" patches/apply.sh          # whole files
+VLLM_DIR="$VLLM_DIR" patches/apply.sh --diff   # unified diff (+ the cubin copied separately)
 ```
 
 `sm75.diff` was generated against upstream commit `5605981e2` (the `g` suffix of the version
@@ -277,13 +380,16 @@ string) and round-trips: pristine + diff reproduces the tested tree byte-for-byt
 ### Provenance of the patch set
 
 1. The wheel's own `RECORD` lists a sha256 for all 10,619 installed files. Re-hashing the live tree
-   against it gives **exactly 24 mismatches** — the patch set below is that list, not a selection
-   made by reading diffs.
+   against it lists every changed file — the patch set is that list, not a selection made by reading
+   diffs. `ops/cuda_attn_sm75.py` is the one file that is *added* rather than *modified*, so it does
+   not appear in `RECORD`; it is identified by walking the tree instead.
 2. The pristine side was rebuilt from upstream commit `5605981e2` (nightlies of that date are no
-   longer served by `wheels.vllm.ai`), and every one of the 24 files was checked against its
-   `RECORD` hash before being used as a diff base.
+   longer served by `wheels.vllm.ai`), and every modified file was checked against its `RECORD` hash
+   before being used as a diff base.
 3. `patches/sm75.diff` was verified by applying it to that baseline with `patch -p1` and comparing
-   the result to the live tree: all 24 files identical, 740 diff lines.
+   the result to the live tree: all 27 `.py` files identical, 1,183 diff lines. The same was done
+   end to end with `apply.sh` in both modes, each ending in a green `SHA256SUMS` check.
+
 4. `patches/SHA256SUMS` pins the tested tree, so `apply.sh` can prove a reinstallation is the same
    build the numbers came from.
 
@@ -322,13 +428,17 @@ Consequences:
 2. `pip list` does not describe what vLLM imports (`transformers` is shadowed).
 3. A venv created on a clean machine needs these packages installed first.
 
-Self-contained installation:
+`scripts/setup_venv.sh` reproduces this by writing a `.pth` of its own — `_base_deps.pth` (the
+reference host happened to call it `_hq_deps.pth`). To make the venv self-contained instead, install
+the packages and then delete that `.pth`:
 
 ```bash
 pip install torch==2.14.0 triton==3.8.0 humming-kernels==0.1.19 tokenizers==0.23.3 \
             flashinfer-python==0.7.2.post1 xgrammar==0.2.8 numpy==2.3.5 safetensors==0.8.0
-rm "$VENV/lib/python3.12/site-packages/_hq_deps.pth"
+rm "$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/_base_deps.pth"
 ```
+
+or run `ISOLATED=1 scripts/setup_venv.sh` from the start, which never creates the `.pth`.
 
 The measurements were not taken against an isolated venv; that path is untested.
 
@@ -348,9 +458,9 @@ against its own `RECORD` hashes (`sha256` over every `.py` in the wheel):
 | vllm | 0.33.0 | 66 of 3231 `.py` files modified | no, shadowed |
 | tokenspeed-triton | 3.9.10.post20261028 | clean, 138 files | no, separate module |
 
-1. The base environment holds a community-patched vLLM 0.33.0 (the *HyperQwen* patch set, 66 files,
-   mostly under `entrypoints/openai/`, `config/speculative.py`, `_custom_ops.py`) for
-   `Qwen3.8-27B-FP8`. This port does not use it: `inkling2`'s vLLM dev12 precedes it on `sys.path`
+1. The base environment also holds a community-patched vLLM 0.33.0 (66 of 3231 `.py` files modified,
+   mostly under `entrypoints/openai/`, `config/speculative.py`, `_custom_ops.py`) serving another
+   production model. This port does not use it: `inkling2`'s vLLM dev12 precedes it on `sys.path`
    and `vllm.__version__` reports `0.35.0rc1.dev12`. Removing the local vllm falls back to 0.33.0
    and invalidates every figure above.
 2. `tokenspeed-triton` is a vendor Triton release for TokenSpeed
@@ -428,7 +538,7 @@ Thinking Machines (model). The vLLM project. snailbrainx's sm_80 port.
 
 **Apache-2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-This is the most permissive license available to this repository, not merely a choice: 24 of its
+This is the most permissive license available to this repository, not merely a choice: 26 of its
 files are modified copies of vLLM (Apache-2.0), and Apache-2.0 §4 requires redistributed
 derivatives to keep that license and its notices. The model weights
 ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) are also

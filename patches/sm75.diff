@@ -20,6 +20,61 @@
              f"sconv SWA cache supports bfloat16 only, got {self._dtype}"
          )
          # Register in the forward context so the runner enumerates this owner as
+--- a/models/inkling2/nvidia/attention.py
++++ b/models/inkling2/nvidia/attention.py
+@@ -3,6 +3,7 @@
+ """Inkling2 attention: relative-bias GQA with short-conv K/V, L2-clipped
+ q/k/r, gated output and per-token attention sinks."""
+ 
++import os
+ from dataclasses import dataclass, field
+ from functools import partial
+ from typing import cast
+@@ -580,6 +581,24 @@
+         max_query_len = md.max_query_len
+         if mixed:
+             max_query_len = min(self.max_decode_query_len, num_tokens - num_reqs + 1)
++        if os.environ.get("INKLING_SM75_CUDA_ATTN") == "1":
++            # sm75: split-KV CUDA kernel writes the gated output directly
++            try:
++                from .ops.cuda_attn_sm75 import rel_attention_decode
++                if rel_attention_decode(
++                    q, key_cache, value_cache, rel_logits, gate, sinks, output,
++                    block_table=md.block_table[:num_reqs],
++                    cache_seqlens=md.seq_lens[:num_reqs],
++                    cu_seqlens_q=md.query_start_loc[: num_reqs + 1],
++                    max_query_len=max_query_len,
++                    num_actual_tokens=num_tokens,
++                    softmax_scale=self.scaling,
++                    window=self.sliding_window if self.is_local else 0,
++                    num_splits=num_splits,
++                ):
++                    return
++            except Exception:
++                pass
+         rel_decode_attention(
+             q,
+             key_cache,
+@@ -618,6 +637,19 @@
+             cu_seqlens_q = cu_seqlens_q - num_decode_tokens
+         key_cache, value_cache = self._split_kv_cache(kv_cache)
+         if not use_sm100_kernels():
++            if os.environ.get("INKLING_SM75_CUDA_ATTN") == "1":
++                # sm75: tensor-core CUDA kernel for the prefill attention
++                from .ops.cuda_attn_sm75 import rel_attention_out_lse
++                if rel_attention_out_lse(
++                    q[:nt], key_cache, value_cache, rel_logits, out, lse,
++                    block_table=md.block_table[num_decodes:],
++                    cache_seqlens=md.seq_lens[num_decodes:],
++                    cu_seqlens_q=cu_seqlens_q,
++                    max_query_len=md.max_query_len,
++                    softmax_scale=self.scaling,
++                    window=self.sliding_window if self.is_local else 0,
++                ):
++                    return
+             rel_attention(
+                 q[:nt],
+                 key_cache,
 --- a/models/inkling2/nvidia/dspark.py
 +++ b/models/inkling2/nvidia/dspark.py
 @@ -99,7 +99,7 @@
@@ -230,7 +285,7 @@
  def _block_m(max_query_len: int, group: int) -> int:
      rows = max_query_len * group
      return 16 if rows <= 16 else 32 if rows <= 32 else 64 if rows <= 64 else 128
-@@ -315,6 +325,17 @@
+@@ -315,6 +325,24 @@
          lse = out
      block_m = _block_m(max_query_len, group)
      num_stages = 2
@@ -239,6 +294,13 @@
 +        # DSM-PATCH sm75: Turing has 64 KiB of shared memory.
 +        block_m = min(block_m, 32)
 +        num_stages = 1
++        # DSM-PATCH sm75 tunables: sweep hooks, inert unless the env vars are set.
++        _env_bm = os.environ.get("INKLING_SM75_BLOCK_M")
++        _env_st = os.environ.get("INKLING_SM75_STAGES")
++        if _env_bm:
++            block_m = min(int(_env_bm), 128)
++        if _env_st:
++            num_stages = max(1, int(_env_st))
 +        if os.environ.get("INKLING_SM75_DEBUG"):
 +            print(
 +                f"[SM75] rel_attention block_m={block_m} stages={num_stages} "
@@ -248,18 +310,29 @@
      if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
          # SM8x: software E4M3 decode at 2^-8 (K rescaled here, V in the
          # kernel). Its extra registers spill at BLOCK_M 128, and at 64 with
-@@ -373,7 +394,12 @@
+@@ -373,7 +401,22 @@
          DRAFT=draft,
          MODE=mode,
          BLOCK_M=block_m,
 -        BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
+-        num_warps=8 if block_m >= 128 else 4,
 +        # DSM-PATCH sm75: BLOCK_N=128 makes K+V need 64 KiB alone.
 +        BLOCK_N=(
-+            64
++            int(os.environ["INKLING_SM75_BLOCK_N"])
++            if _is_inkling_sm75() and os.environ.get("INKLING_SM75_BLOCK_N")
++            else 64
 +            if _is_inkling_sm75()
 +            else (64 if block_m >= 128 else 128 if block_m <= 32 else 64)
 +        ),
-         num_warps=8 if block_m >= 128 else 4,
++        num_warps=(
++            int(os.environ["INKLING_SM75_WARPS"])  # DSM-PATCH sm75 warps
++            if os.environ.get("INKLING_SM75_WARPS")
++            # DSM-PATCH sm75 warps default: 8 warps measured +49% (4K) .. +88% (28K) prefill over 4 on
++            # sm75, with identical outputs (needle 4K/8K, vision, zh/en/code).
++            else 8
++            if _is_inkling_sm75()
++            else (8 if block_m >= 128 else 4)
++        ),
          num_stages=num_stages,
      )
 --- a/models/inkling2/nvidia/ops/conv_mix.py
@@ -273,6 +346,328 @@
      for t in (residual, addend, last):
          assert t is None or (t.is_contiguous() and t.shape == conv_out.shape)
      assert residual is None or addend is not None
+--- /dev/null
++++ b/models/inkling2/nvidia/ops/cuda_attn_sm75.py
+@@ -0,0 +1,319 @@
++"""sm75 CUDA rel-attention via the CUDA **driver** API.
++
++The kernels ship as a cubin and are launched with cuLaunchKernel inside the
++process's current context, so they use the same context and stream as torch.
++That is what the statically linked cudart could not do: its context differed
++from torch's, so stream handles were invalid ("invalid device context").
++
++Prefill: rel_attn_kernel (WMMA, paged fp8/fp16 KV, shear rel logits, OUT_LSE).
++Decode : rel_attn_decode_kernel (split-KV) + rel_attn_combine_kernel, which
++         write the gated output (fp16 or bf16) directly.
++
++Enable with INKLING_SM75_CUDA_ATTN=1; the Triton kernel stays the default.
++
++The cubin ships next to this file and is resolved relative to it, so no path is
++hardcoded. Override with INKLING_SM75_CUDA_ATTN_CUBIN if you built your own from
++patches/cuda/rel_attn_sm75.cu:
++
++    nvcc -arch=sm_75 -O3 -cubin rel_attn_sm75.cu -o rel_attn_sm75.cubin
++"""
++import ctypes
++import os
++
++import torch
++
++_CUBIN = os.environ.get(
++    "INKLING_SM75_CUDA_ATTN_CUBIN",
++    os.path.join(os.path.dirname(os.path.abspath(__file__)), "rel_attn_sm75.cubin"),
++)
++_missing = None
++_libcuda = None
++_fns = {}
++_announced = False
++_dec_announced = False
++_why = "not called"
++_partials = {}
++
++_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
++_BLK_N, _D, _BLK_M, _NWARP = 64, 128, 48, 3
++_DYN = _BLK_N * _D * 2 * 2 + _BLK_M * _D * 2 + _NWARP * 256 * 4 + _NWARP * 256 * 2 \
++    + _BLK_M * 4 * 3 + 256 * 2
++
++
++def _load():
++    global _libcuda, _missing
++    if _fns or _missing is not None:
++        return _libcuda
++    try:
++        cu = ctypes.CDLL("libcuda.so.1")
++        P = ctypes.POINTER(ctypes.c_void_p)
++        cu.cuInit.argtypes = [ctypes.c_uint]
++        cu.cuInit.restype = ctypes.c_int
++        cu.cuCtxGetCurrent.argtypes = [P]
++        cu.cuCtxGetCurrent.restype = ctypes.c_int
++        cu.cuModuleLoadData.argtypes = [P, ctypes.c_void_p]
++        cu.cuModuleLoadData.restype = ctypes.c_int
++        cu.cuModuleGetFunction.argtypes = [P, ctypes.c_void_p, ctypes.c_char_p]
++        cu.cuModuleGetFunction.restype = ctypes.c_int
++        cu.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
++        cu.cuFuncSetAttribute.restype = ctypes.c_int
++        cu.cuLaunchKernel.argtypes = [
++            ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
++            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
++            ctypes.c_void_p, P, P]
++        cu.cuLaunchKernel.restype = ctypes.c_int
++
++        cu.cuInit(0)
++        ctx = ctypes.c_void_p()
++        if cu.cuCtxGetCurrent(ctypes.byref(ctx)) != 0 or not ctx.value:
++            _missing = "no current CUDA context"
++            return None
++        blob = open(_CUBIN, "rb").read()
++        buf = ctypes.create_string_buffer(blob, len(blob))
++        mod = ctypes.c_void_p()
++        rc = cu.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(buf, ctypes.c_void_p))
++        if rc != 0:
++            _missing = "cuModuleLoadData rc=%d" % rc
++            return None
++        for name in (b"rel_attn_kernel", b"rel_attn_decode_kernel",
++                     b"rel_attn_combine_kernel"):
++            fn = ctypes.c_void_p()
++            rc = cu.cuModuleGetFunction(ctypes.byref(fn), mod, name)
++            if rc != 0:
++                _missing = "cuModuleGetFunction(%s) rc=%d" % (name, rc)
++                return None
++            cu.cuFuncSetAttribute(fn, _CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
++                                  ctypes.c_int(_DYN + 2048))
++            _fns[name] = fn
++        _libcuda = cu
++        return cu
++    except OSError as e:
++        _missing = str(e)
++        return None
++
++
++def available() -> bool:
++    return _load() is not None
++
++
++def unavailable_reason():
++    return _missing
++
++
++def why() -> str:
++    """Last reason the decode path declined (diagnostic)."""
++    return _why
++
++
++def _launch(fn, grid, block, dyn, vals):
++    params = (ctypes.c_void_p * len(vals))(
++        *[ctypes.c_void_p(ctypes.addressof(v)) for v in vals])
++    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
++    return _libcuda.cuLaunchKernel(fn, grid[0], grid[1], grid[2],
++                                   block[0], block[1], block[2],
++                                   dyn, stream, params, None)
++
++
++def _kv(key_cache, value_cache):
++    if key_cache.dtype == torch.float8_e4m3fn:
++        key_cache = key_cache.view(torch.uint8)
++        value_cache = value_cache.view(torch.uint8)
++    return key_cache, value_cache
++
++
++def rel_attention_out_lse(
++    q: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    rel_logits: torch.Tensor,
++    out: torch.Tensor,
++    lse: torch.Tensor,
++    *,
++    block_table: torch.Tensor,
++    cache_seqlens: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    max_query_len: int,
++    softmax_scale: float,
++    window: int,
++) -> bool:
++    """Prefill path (MODE_OUT_LSE): returns True if the CUDA kernel ran."""
++    if _load() is None:
++        return False
++    key_cache, value_cache = _kv(key_cache, value_cache)
++    if key_cache.dtype not in (torch.float16, torch.uint8):
++        return False
++    if q.dtype != torch.float16 or not q.is_contiguous():
++        return False
++    # prefill only: this kernel has no split-K, short-query batches stay on Triton
++    if max_query_len < 64 or q.shape[0] < max_query_len:
++        return False
++    if block_table.numel() == 0 or cu_seqlens_q.numel() < 2:
++        return False
++
++    fp8 = 1 if key_cache.dtype == torch.uint8 else 0
++    hq, hkv = q.shape[1], key_cache.shape[2]
++    if hq % hkv:
++        return False
++    g = hq // hkv
++    if g * 16 > _BLK_M:
++        return False
++    extent = rel_logits.shape[2] - 256
++    page = key_cache.shape[1]
++    num_reqs = block_table.shape[0]
++
++    global _announced
++    if not _announced:
++        _announced = True
++        print("[cuda_attn_sm75] prefill engaged (kv %s strides %s)"
++              % (key_cache.dtype, key_cache.stride()), flush=True)
++
++    ptr = ctypes.c_uint64
++    vals = [ptr(q.data_ptr()), ptr(key_cache.data_ptr()), ptr(value_cache.data_ptr()),
++            ptr(rel_logits.data_ptr()), ptr(out.data_ptr()), ptr(lse.data_ptr()),
++            ptr(block_table.data_ptr()), ptr(cache_seqlens.data_ptr()),
++            ptr(cu_seqlens_q.data_ptr())]
++    vals += [ctypes.c_int(v) for v in (hq, hkv, g, extent, window, page,
++                                       block_table.stride(0))]
++    vals += [ctypes.c_long(v) for v in (
++        q.stride(0), q.stride(1),
++        key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
++        rel_logits.stride(0), rel_logits.stride(1),
++        out.stride(0), out.stride(1), lse.stride(0), lse.stride(1))]
++    vals += [ctypes.c_float(softmax_scale), ctypes.c_int(fp8)]
++    rc = _launch(_fns[b"rel_attn_kernel"],
++                 ((max_query_len + 15) // 16, hkv, num_reqs), (96, 1, 1), _DYN, vals)
++    return rc == 0
++
++
++def rel_attention_decode(
++    q: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    rel_logits: torch.Tensor,
++    gate: torch.Tensor,
++    sinks: torch.Tensor,
++    out: torch.Tensor,
++    *,
++    block_table: torch.Tensor,
++    cache_seqlens: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    max_query_len: int,
++    num_actual_tokens: int,
++    softmax_scale: float,
++    window: int,
++    num_splits: int,
++) -> bool:
++    """Split-KV decode: writes the gated `out` (T, H*D) in place."""
++    global _why, _dec_announced
++    if _load() is None:
++        _why = "lib unavailable: %s" % _missing
++        return False
++    key_cache, value_cache = _kv(key_cache, value_cache)
++    if key_cache.dtype not in (torch.float16, torch.uint8):
++        _why = "kv dtype %s" % key_cache.dtype
++        return False
++    if q.dtype != torch.float16 or not q.is_contiguous():
++        _why = "q %s contig=%s" % (q.dtype, q.is_contiguous())
++        return False
++    if out.dtype not in (torch.float16, torch.bfloat16) or not out.is_contiguous():
++        _why = "out %s contig=%s" % (out.dtype, out.is_contiguous())
++        return False
++    hq, hkv = q.shape[1], key_cache.shape[2]
++    if hq % hkv:
++        _why = "hq %d not divisible by hkv %d" % (hq, hkv)
++        return False
++    g = hq // hkv
++    if max_query_len < 1 or max_query_len > _BLK_M // g:
++        _why = "maxq %d vs limit %d" % (max_query_len, _BLK_M // g)
++        return False
++    if block_table.numel() == 0 or cu_seqlens_q.numel() < 2:
++        _why = "empty block_table/cu_seqlens"
++        return False
++
++    fp8 = 1 if key_cache.dtype == torch.uint8 else 0
++    out_bf = 1 if out.dtype == torch.bfloat16 else 0
++    extent = rel_logits.shape[2] - 256
++    page = key_cache.shape[1]
++    num_reqs = block_table.shape[0]
++    num_tokens = q.shape[0]
++    splits = max(int(num_splits), 1)
++    _ov = os.environ.get("INKLING_SM75_DECODE_SPLITS")
++    if _ov:
++        splits = max(int(_ov), 1)
++
++    if not _dec_announced:
++        _dec_announced = True
++        print("[cuda_attn_sm75] decode split-K engaged: splits=%d maxq=%d T=%d "
++              "gate=%s out=%s" % (splits, max_query_len, num_tokens,
++                                  gate.dtype, out.dtype), flush=True)
++
++    # fp16 gate/sink in place, otherwise convert once (the kernel addresses bytes)
++    if gate.dtype == torch.float16 and sinks.dtype == torch.float16 \
++            and gate.is_contiguous() and sinks.is_contiguous():
++        gate_f, sink_f, gs_half = gate, sinks, 1
++    else:
++        gs_half = 0
++        gate_f = gate if gate.dtype == torch.float32 else gate.float()
++        sink_f = sinks if sinks.dtype == torch.float32 else sinks.float()
++        if not gate_f.is_contiguous():
++            gate_f = gate_f.contiguous()
++        if not sink_f.is_contiguous():
++            sink_f = sink_f.contiguous()
++
++    ptr = ctypes.c_uint64
++    if splits > 1:
++        key = (splits, num_tokens, hq, str(q.device))
++        bufs = _partials.get(key)
++        if bufs is None:
++            bufs = (
++                torch.empty((splits * num_tokens * hq * _D,), device=q.device,
++                            dtype=torch.float32),
++                torch.empty((splits * num_tokens * hq,), device=q.device,
++                            dtype=torch.float32),
++                torch.empty((splits * num_tokens * hq,), device=q.device,
++                            dtype=torch.float32),
++            )
++            _partials[key] = bufs
++        pa, pm, pl = bufs
++        pa_p, pm_p, pl_p = pa.data_ptr(), pm.data_ptr(), pl.data_ptr()
++    else:
++        pa_p = pm_p = pl_p = 0
++
++    vals = [ptr(q.data_ptr()), ptr(key_cache.data_ptr()), ptr(value_cache.data_ptr()),
++            ptr(rel_logits.data_ptr()),
++            ptr(pa_p), ptr(pm_p), ptr(pl_p), ptr(out.data_ptr()),
++            ptr(gate_f.data_ptr()), ptr(sink_f.data_ptr()),
++            ptr(block_table.data_ptr()), ptr(cache_seqlens.data_ptr()),
++            ptr(cu_seqlens_q.data_ptr())]
++    vals += [ctypes.c_int(v) for v in (hq, hkv, g, extent, window, page,
++                                       block_table.stride(0), splits)]
++    vals += [ctypes.c_long(v) for v in (
++        q.stride(0), q.stride(1),
++        key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
++        rel_logits.stride(0), rel_logits.stride(1),
++        num_tokens * hq * _D, hq * _D, _D, num_tokens * hq, hq)]
++    vals += [ctypes.c_int(v) for v in (hq * _D, hq)]
++    vals += [ctypes.c_float(softmax_scale), ctypes.c_int(fp8),
++             ctypes.c_int(out_bf), ctypes.c_int(gs_half)]
++    rc = _launch(_fns[b"rel_attn_decode_kernel"],
++                 (splits, hkv, num_reqs), (96, 1, 1), _DYN, vals)
++    if rc != 0:
++        _why = "decode launch rc=%d" % rc
++        return False
++
++    if splits > 1:
++        cvals = [ptr(pa_p), ptr(pm_p), ptr(pl_p), ptr(out.data_ptr()),
++                 ptr(gate_f.data_ptr()), ptr(sink_f.data_ptr())]
++        cvals += [ctypes.c_int(v) for v in (num_tokens, hq, splits)]
++        cvals += [ctypes.c_long(v) for v in (
++            num_tokens * hq * _D, hq * _D, _D, num_tokens * hq, hq)]
++        cvals += [ctypes.c_int(v) for v in (hq * _D, hq, out_bf, gs_half)]
++        rc = _launch(_fns[b"rel_attn_combine_kernel"],
++                     (num_tokens, hq, 1), (128, 1, 1), 0, cvals)
++        if rc != 0:
++            _why = "combine launch rc=%d" % rc
++            return False
++    if num_actual_tokens < num_tokens:
++        out[num_actual_tokens:].zero_()
++    _why = "ok"
++    return True
 --- a/models/inkling2/nvidia/ops/dspark.py
 +++ b/models/inkling2/nvidia/ops/dspark.py
 @@ -93,7 +93,7 @@
@@ -329,6 +724,54 @@
  
  
  def markov_gate(
+--- a/models/inkling2/nvidia/ops/linear.py
++++ b/models/inkling2/nvidia/ops/linear.py
+@@ -3,6 +3,8 @@
+ """bf16 linears: small batches on FlashInfer's CuTe DSL low-M kernels, and the
+ reference `linear` with fp32 accumulation in ordered 1024-wide K groups."""
+ 
++import os
++
+ import torch
+ 
+ from vllm.platforms import current_platform
+@@ -217,6 +219,21 @@
+     `launch_dependents`, the next kernel may start (and must wait) while
+     the TMA kernel runs."""
+     assert x.is_contiguous() and weight.is_contiguous()
++    # DSM-PATCH sm75 cublas kgroup: Triton emits no MMA on Turing, so this [N_163] on CUDA
++    # cores (17.3% of prefill GPU time in nsys). cuBLAS uses the tensor cores;
++    # the fp32 accumulation order differs, hence the env-gated A/B.
++    _cap = current_platform.get_device_capability()
++    if (
++        # DSM-PATCH sm75 cublas default: measured on 2x2080Ti (sm75): prefill +14..27%, decode +17%.
++        (os.environ.get("INKLING_SM75_CUBLAS_LKG", "1") != "0")
++        and _cap is not None
++        and _cap.major < 8
++        and x.dtype in (torch.float16, torch.bfloat16)
++    ):
++        y = torch.nn.functional.linear(x, weight)
++        if out_dtype == torch.float32 and y.dtype != torch.float32:
++            y = y.float()
++        return y.unsqueeze(0)
+     tokens, hidden = x.shape
+     n = weight.shape[0]
+     # SM86/89 and SM12x allow ~99 KiB of shared memory per block; SM80 and
+@@ -289,6 +306,14 @@
+     Each 1024-wide K group is accumulated in fp32 and the partials are summed in
+     order, as in the reference `linear`.
+     """
++    # DSM-PATCH sm75 cublas lkg: Turing gets no MMA from Triton, so this GEMM ran on CUDA cores and
++    # was 17.3% of prefill GPU time. cuBLAS uses the tensor cores; the fp32
++    # accumulation order changes, hence the A/B switch.
++    if os.environ.get("INKLING_SM75_CUBLAS_LKG") and x.dtype in (
++        torch.float16, torch.bfloat16
++    ):
++        y = torch.nn.functional.linear(x, weight)
++        return y if y.dtype == out_dtype else y.to(out_dtype)
+     partials = k_group_partials(x, weight, out_dtype)
+     if partials.shape[0] == 1:
+         return partials[0]
 --- a/models/inkling2/nvidia/ops/ll_gemm_sm120.py
 +++ b/models/inkling2/nvidia/ops/ll_gemm_sm120.py
 @@ -250,7 +250,7 @@

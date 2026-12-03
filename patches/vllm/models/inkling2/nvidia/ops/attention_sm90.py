@@ -330,6 +330,13 @@ def rel_attention(
         # DSM-PATCH sm75: Turing has 64 KiB of shared memory.
         block_m = min(block_m, 32)
         num_stages = 1
+        # DSM-PATCH sm75 tunables: sweep hooks, inert unless the env vars are set.
+        _env_bm = os.environ.get("INKLING_SM75_BLOCK_M")
+        _env_st = os.environ.get("INKLING_SM75_STAGES")
+        if _env_bm:
+            block_m = min(int(_env_bm), 128)
+        if _env_st:
+            num_stages = max(1, int(_env_st))
         if os.environ.get("INKLING_SM75_DEBUG"):
             print(
                 f"[SM75] rel_attention block_m={block_m} stages={num_stages} "
@@ -396,10 +403,20 @@ def rel_attention(
         BLOCK_M=block_m,
         # DSM-PATCH sm75: BLOCK_N=128 makes K+V need 64 KiB alone.
         BLOCK_N=(
-            64
+            int(os.environ["INKLING_SM75_BLOCK_N"])
+            if _is_inkling_sm75() and os.environ.get("INKLING_SM75_BLOCK_N")
+            else 64
             if _is_inkling_sm75()
             else (64 if block_m >= 128 else 128 if block_m <= 32 else 64)
         ),
-        num_warps=8 if block_m >= 128 else 4,
+        num_warps=(
+            int(os.environ["INKLING_SM75_WARPS"])  # DSM-PATCH sm75 warps
+            if os.environ.get("INKLING_SM75_WARPS")
+            # DSM-PATCH sm75 warps default: 8 warps measured +49% (4K) .. +88% (28K) prefill over 4 on
+            # sm75, with identical outputs (needle 4K/8K, vision, zh/en/code).
+            else 8
+            if _is_inkling_sm75()
+            else (8 if block_m >= 128 else 4)
+        ),
         num_stages=num_stages,
     )
